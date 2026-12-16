@@ -34,6 +34,20 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
 
   const mcpPath = getMcpPath(config);
 
+  app.use((req, res, next) => {
+    if (
+      req.path.startsWith("/mcp") ||
+      req.path.startsWith("/.well-known") ||
+      req.path.startsWith("/oauth") ||
+      (req.method === "POST" && req.path === "/")
+    ) {
+      res.on("finish", () => {
+        console.log(`[http] ${req.method} ${req.originalUrl} -> ${res.statusCode}`);
+      });
+    }
+    next();
+  });
+
   // Root info page
   app.get("/", async (_req, res) => {
     const schedules = await scheduler.listSchedules();
@@ -91,10 +105,11 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
 
   // Streamable HTTP MCP endpoint
   const authMiddleware = createMcpAuthMiddleware(config);
-  app.all(mcpPath, authMiddleware, async (req, res) => {
+  const handleMcpRequest = async (req, res) => {
     const server = createMcpServer({ config, store, mailer, scheduler });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
+      enableJsonResponse: true,
     });
 
     res.on("close", () => {
@@ -119,7 +134,12 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
         });
       }
     }
-  });
+  };
+
+  app.all(mcpPath, authMiddleware, handleMcpRequest);
+  if (!config.auth.mcpPathSecret) {
+    app.post("/", authMiddleware, handleMcpRequest);
+  }
 
   return { app, config, store, mailer, scheduler, mcpPath };
 }

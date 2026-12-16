@@ -87,14 +87,11 @@ export function registerAuthRoutes(app, config) {
       resource: `${baseUrl}${mcpPath}`,
       authorization_servers: [baseUrl],
       bearer_methods_supported: ["header"],
-      scopes_supported: ["mcp:tools"],
+      scopes_supported: ["mcp:tools", "offline_access"],
     });
   };
 
-  app.get("/.well-known/oauth-protected-resource", protectedResourceHandler);
-  app.get(/^\/\.well-known\/oauth-protected-resource\/.*/, protectedResourceHandler);
-
-  app.get("/.well-known/oauth-authorization-server", (req, res) => {
+  const authServerMetadataHandler = (req, res) => {
     const baseUrl = getBaseUrl(req, config);
     res.json({
       issuer: baseUrl,
@@ -103,11 +100,25 @@ export function registerAuthRoutes(app, config) {
       registration_endpoint: `${baseUrl}/oauth/register`,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
-      token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+      token_endpoint_auth_methods_supported: [
+        "none",
+        "client_secret_post",
+        "client_secret_basic",
+      ],
       code_challenge_methods_supported: ["S256"],
-      scopes_supported: ["mcp:tools"],
+      scopes_supported: ["mcp:tools", "offline_access"],
     });
-  });
+  };
+
+  app.get("/.well-known/oauth-protected-resource", protectedResourceHandler);
+  app.get(/^\/\.well-known\/oauth-protected-resource\/.*/, protectedResourceHandler);
+
+  app.get("/.well-known/oauth-authorization-server", authServerMetadataHandler);
+  app.get(/^\/\.well-known\/oauth-authorization-server\/.*/, authServerMetadataHandler);
+  app.get("/.well-known/openid-configuration", authServerMetadataHandler);
+  app.get(/^\/\.well-known\/openid-configuration\/.*/, authServerMetadataHandler);
+  app.get(`${mcpPath}/.well-known/oauth-authorization-server`, authServerMetadataHandler);
+  app.get(`${mcpPath}/.well-known/openid-configuration`, authServerMetadataHandler);
 
   // Dynamic Client Registration (RFC 7591)
   app.post("/oauth/register", (req, res) => {

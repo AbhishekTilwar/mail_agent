@@ -221,6 +221,12 @@ test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer"
     assert.equal(metaRes.status, 200);
     const meta = await metaRes.json();
     assert.equal(meta.token_endpoint, `${baseUrl}/oauth/token`);
+    assert.ok(meta.scopes_supported.includes("offline_access"));
+
+    const pathMetaRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server/mcp`);
+    assert.equal(pathMetaRes.status, 200);
+    const oidcRes = await fetch(`${baseUrl}/.well-known/openid-configuration`);
+    assert.equal(oidcRes.status, 200);
 
     const regRes = await fetch(meta.registration_endpoint, {
       method: "POST",
