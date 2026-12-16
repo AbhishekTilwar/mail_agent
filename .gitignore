@@ -3,3 +3,7 @@ node_modules/
 data/
 *.log
 .DS_Store
+*firebase-adminsdk*.json
+service-account*.json
+serviceAccount*.json
+
