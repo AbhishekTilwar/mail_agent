@@ -30,6 +30,16 @@ export function loadConfig(overrides = {}) {
       ? Boolean(overrides.smtpSecure)
       : parseBool(process.env.SMTP_SECURE, smtpPort === 465);
 
+  const brevoApiKey = overrides.brevoApiKey ?? process.env.BREVO_API_KEY ?? "";
+  const resendApiKey = overrides.resendApiKey ?? process.env.RESEND_API_KEY ?? "";
+  const mailWebhookUrl = overrides.mailWebhookUrl ?? process.env.MAIL_WEBHOOK_URL ?? "";
+  const mailWebhookSecret = overrides.mailWebhookSecret ?? process.env.MAIL_WEBHOOK_SECRET ?? "";
+  const mailProvider = String(
+    overrides.mailProvider ?? process.env.MAIL_PROVIDER ?? "auto"
+  )
+    .trim()
+    .toLowerCase();
+
   const oauthPassword = overrides.oauthPassword ?? process.env.OAUTH_PASSWORD ?? "";
   const mcpApiKey = overrides.mcpApiKey ?? process.env.MCP_API_KEY ?? "";
   const mcpPathSecret = (overrides.mcpPathSecret ?? process.env.MCP_PATH_SECRET ?? "").replace(/^\/+|\/+$/g, "");
@@ -72,13 +82,33 @@ export function loadConfig(overrides = {}) {
       privateKey: firebasePrivateKey,
       collectionPrefix: firebaseCollectionPrefix,
     },
+    mail: {
+      provider: mailProvider,
+      from:
+        overrides.mailFrom ??
+        process.env.MAIL_FROM ??
+        overrides.smtpFrom ??
+        process.env.SMTP_FROM ??
+        process.env.SMTP_USER ??
+        "",
+      brevoApiKey,
+      resendApiKey,
+      webhookUrl: mailWebhookUrl,
+      webhookSecret: mailWebhookSecret,
+    },
     smtp: {
       host: overrides.smtpHost ?? process.env.SMTP_HOST ?? "",
       port: smtpPort,
       secure: smtpSecure,
       user: overrides.smtpUser ?? process.env.SMTP_USER ?? "",
       pass: overrides.smtpPass ?? process.env.SMTP_PASS ?? "",
-      from: overrides.smtpFrom ?? process.env.SMTP_FROM ?? process.env.SMTP_USER ?? "",
+      from:
+        overrides.mailFrom ??
+        process.env.MAIL_FROM ??
+        overrides.smtpFrom ??
+        process.env.SMTP_FROM ??
+        process.env.SMTP_USER ??
+        "",
     },
     auth: {
       oauthPassword,

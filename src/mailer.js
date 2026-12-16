@@ -10,16 +10,52 @@ function normalizeToArray(value) {
   return Array.isArray(value) ? value : [value];
 }
 
+export function parseAddress(raw) {
+  const str = String(raw ?? "").trim();
+  const match = str.match(/^"?([^"<]*)"?\s*<([^>]+)>$/);
+  if (match) {
+    const name = match[1].trim();
+    const email = match[2].trim();
+    return { email, ...(name ? { name } : {}) };
+  }
+  return { email: str };
+}
+
+function toBrevoRecipient(item) {
+  if (typeof item === "string") return parseAddress(item);
+  return { email: item.email, ...(item.name ? { name: item.name } : {}) };
+}
+
 export class Mailer {
-  constructor(config, store, transportOverride = null) {
+  constructor(config, store, transportOverride = null, fetchOverride = null) {
     this.config = config;
     this.store = store;
     this._transporter = transportOverride;
+    this._fetch = fetchOverride ?? globalThis.fetch;
+  }
+
+  getFromAddress() {
+    return this.config.mail?.from || this.config.smtp?.from || "";
+  }
+
+  getProvider() {
+    const explicit = this.config.mail?.provider;
+    if (explicit && explicit !== "auto") {
+      return explicit;
+    }
+    if (this._transporter) return "smtp";
+    if (this.config.mail?.brevoApiKey) return "brevo";
+    if (this.config.mail?.resendApiKey) return "resend";
+    if (this.config.mail?.webhookUrl) return "webhook";
+    if (this.config.smtp?.host) return "smtp";
+    return null;
   }
 
   isConfigured() {
-    const { host, from } = this.config.smtp;
-    return Boolean(host && from);
+    const provider = this.getProvider();
+    if (!provider) return false;
+    if (provider === "webhook") return Boolean(this.config.mail?.webhookUrl);
+    return Boolean(this.getFromAddress());
   }
 
   getTransporter() {
@@ -27,7 +63,7 @@ export class Mailer {
     const { host, port, secure, user, pass } = this.config.smtp;
     if (!host) {
       throw new Error(
-        "SMTP is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, and SMTP_FROM environment variables."
+        "Mail provider is not configured. Set BREVO_API_KEY, RESEND_API_KEY, MAIL_WEBHOOK_URL, or SMTP_* environment variables."
       );
     }
 
@@ -35,6 +71,9 @@ export class Mailer {
       host,
       port,
       secure,
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000,
     };
     if (user || pass) {
       transportOptions.auth = { user, pass };
@@ -45,14 +84,200 @@ export class Mailer {
   }
 
   async verifyConnection() {
+    const provider = this.getProvider();
+    if (!provider) {
+      throw new Error(
+        "Mail provider is not configured. Set BREVO_API_KEY, RESEND_API_KEY, MAIL_WEBHOOK_URL, or SMTP_HOST."
+      );
+    }
+
+    if (provider === "brevo") {
+      const res = await this._fetch("https://api.brevo.com/v3/account", {
+        headers: {
+          "api-key": this.config.mail.brevoApiKey,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(`Brevo API error (${res.status}): ${data.message || res.statusText}`);
+      }
+      return {
+        ok: true,
+        provider: "brevo",
+        accountEmail: data.email ?? null,
+        from: this.getFromAddress(),
+      };
+    }
+
+    if (provider === "resend") {
+      const res = await this._fetch("https://api.resend.com/domains", {
+        headers: {
+          Authorization: `Bearer ${this.config.mail.resendApiKey}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(`Resend API error (${res.status}): ${data.message || res.statusText}`);
+      }
+      return {
+        ok: true,
+        provider: "resend",
+        from: this.getFromAddress(),
+      };
+    }
+
+    if (provider === "webhook") {
+      const res = await this._fetch(this.config.mail.webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "verify",
+          ...(this.config.mail.webhookSecret ? { secret: this.config.mail.webhookSecret } : {}),
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || `Mail webhook error (${res.status})`);
+      }
+      return {
+        ok: true,
+        provider: "webhook",
+        from: data.email || this.getFromAddress(),
+      };
+    }
+
     const transporter = this.getTransporter();
     await transporter.verify();
     return {
       ok: true,
+      provider: "smtp",
       host: this.config.smtp.host,
       port: this.config.smtp.port,
       secure: this.config.smtp.secure,
-      from: this.config.smtp.from,
+      from: this.getFromAddress(),
+    };
+  }
+
+  async _dispatch({ provider, from, toList, ccList, bccList, replyTo, subject, text, html }) {
+    if (provider === "brevo") {
+      const sender = parseAddress(from);
+      if (!isValidEmail(sender.email)) {
+        throw new Error("MAIL_FROM or SMTP_FROM must contain a valid sender email for Brevo.");
+      }
+      const payload = {
+        sender,
+        to: toList.map(toBrevoRecipient),
+        ...(ccList.length ? { cc: ccList.map(toBrevoRecipient) } : {}),
+        ...(bccList.length ? { bcc: bccList.map(toBrevoRecipient) } : {}),
+        ...(replyTo ? { replyTo: parseAddress(replyTo) } : {}),
+        subject,
+        ...(text ? { textContent: text } : {}),
+        ...(html ? { htmlContent: html } : {}),
+      };
+      const res = await this._fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": this.config.mail.brevoApiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(`Brevo send failed (${res.status}): ${data.message || res.statusText}`);
+      }
+      return {
+        messageId: data.messageId ?? null,
+        accepted: toList.map((r) => (typeof r === "string" ? r : r.email)),
+        rejected: [],
+      };
+    }
+
+    if (provider === "resend") {
+      const payload = {
+        from,
+        to: toList.map((r) => (typeof r === "string" ? r : formatRecipient(r))),
+        ...(ccList.length ? { cc: ccList } : {}),
+        ...(bccList.length ? { bcc: bccList } : {}),
+        ...(replyTo ? { reply_to: replyTo } : {}),
+        subject,
+        ...(text ? { text } : {}),
+        ...(html ? { html } : {}),
+      };
+      const res = await this._fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.config.mail.resendApiKey}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(`Resend send failed (${res.status}): ${data.message || res.statusText}`);
+      }
+      return {
+        messageId: data.id ?? null,
+        accepted: toList.map((r) => (typeof r === "string" ? r : r.email)),
+        rejected: [],
+      };
+    }
+
+    if (provider === "webhook") {
+      const sender = parseAddress(from);
+      const payload = {
+        action: "send",
+        ...(this.config.mail.webhookSecret ? { secret: this.config.mail.webhookSecret } : {}),
+        ...(sender.name ? { senderName: sender.name } : {}),
+        to: toList.map((r) => (typeof r === "string" ? r : r.email)),
+        ...(ccList.length ? { cc: ccList } : {}),
+        ...(bccList.length ? { bcc: bccList } : {}),
+        ...(replyTo ? { replyTo } : {}),
+        subject,
+        ...(text ? { text } : {}),
+        ...(html ? { html } : {}),
+      };
+      const res = await this._fetch(this.config.mail.webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || `Mail webhook send failed (${res.status})`);
+      }
+      return {
+        messageId: data.messageId ?? null,
+        accepted: toList.map((r) => (typeof r === "string" ? r : r.email)),
+        rejected: [],
+      };
+    }
+
+    const transporter = this.getTransporter();
+    const info = await transporter.sendMail({
+      from,
+      to: toList.map((r) => (typeof r === "string" ? r : formatRecipient(r))),
+      ...(ccList.length ? { cc: ccList } : {}),
+      ...(bccList.length ? { bcc: bccList.map((r) => (typeof r === "string" ? r : formatRecipient(r))) } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      subject,
+      ...(text ? { text } : {}),
+      ...(html ? { html } : {}),
+    });
+    return {
+      messageId: info.messageId,
+      accepted: info.accepted,
+      rejected: info.rejected,
     };
   }
 
@@ -123,19 +348,24 @@ export class Mailer {
       throw new Error("Email content is required (provide 'text' or 'html').");
     }
 
+    const provider = this.getProvider();
+    if (!provider) {
+      throw new Error(
+        "Mail provider is not configured. Set BREVO_API_KEY, RESEND_API_KEY, MAIL_WEBHOOK_URL, or SMTP_* environment variables."
+      );
+    }
+
+    const from = this.getFromAddress();
+    if (!from && provider !== "webhook") {
+      throw new Error("MAIL_FROM or SMTP_FROM (or SMTP_USER) must be configured to send emails.");
+    }
+
     const { recipients, resolvedGroups } = await this.resolveRecipients({
       to,
       groupIds,
       groupNames,
     });
 
-    const transporter = this.getTransporter();
-    const from = this.config.smtp.from;
-    if (!from) {
-      throw new Error("SMTP_FROM (or SMTP_USER) must be configured to send emails.");
-    }
-
-    const formattedRecipients = recipients.map(formatRecipient);
     const ccList = normalizeToArray(cc).filter(Boolean);
     const bccList = normalizeToArray(bcc).filter(Boolean);
 
@@ -143,61 +373,51 @@ export class Mailer {
     try {
       if (sendMode === "individual") {
         for (const recipient of recipients) {
-          const info = await transporter.sendMail({
+          const info = await this._dispatch({
+            provider,
             from,
-            to: formatRecipient(recipient),
-            ...(ccList.length ? { cc: ccList } : {}),
-            ...(bccList.length ? { bcc: bccList } : {}),
-            ...(replyTo ? { replyTo } : {}),
+            toList: [recipient],
+            ccList,
+            bccList,
+            replyTo,
             subject,
-            ...(text ? { text } : {}),
-            ...(html ? { html } : {}),
+            text,
+            html,
           });
-          results.push({
-            to: recipient.email,
-            messageId: info.messageId,
-            accepted: info.accepted,
-            rejected: info.rejected,
-          });
+          results.push({ to: recipient.email, ...info });
         }
       } else if (sendMode === "bcc") {
-        const info = await transporter.sendMail({
+        const sender = parseAddress(from || recipients[0].email);
+        const info = await this._dispatch({
+          provider,
           from,
-          to: from,
-          ...(ccList.length ? { cc: ccList } : {}),
-          bcc: [...formattedRecipients, ...bccList],
-          ...(replyTo ? { replyTo } : {}),
+          toList: [sender],
+          ccList,
+          bccList: [...recipients, ...bccList],
+          replyTo,
           subject,
-          ...(text ? { text } : {}),
-          ...(html ? { html } : {}),
+          text,
+          html,
         });
-        results.push({
-          bcc: recipients.map((r) => r.email),
-          messageId: info.messageId,
-          accepted: info.accepted,
-          rejected: info.rejected,
-        });
+        results.push({ bcc: recipients.map((r) => r.email), ...info });
       } else {
-        const info = await transporter.sendMail({
+        const info = await this._dispatch({
+          provider,
           from,
-          to: formattedRecipients,
-          ...(ccList.length ? { cc: ccList } : {}),
-          ...(bccList.length ? { bcc: bccList } : {}),
-          ...(replyTo ? { replyTo } : {}),
+          toList: recipients,
+          ccList,
+          bccList,
+          replyTo,
           subject,
-          ...(text ? { text } : {}),
-          ...(html ? { html } : {}),
+          text,
+          html,
         });
-        results.push({
-          to: recipients.map((r) => r.email),
-          messageId: info.messageId,
-          accepted: info.accepted,
-          rejected: info.rejected,
-        });
+        results.push({ to: recipients.map((r) => r.email), ...info });
       }
 
       await this.store.appendLog({
         scheduleId,
+        provider,
         to: recipients.map((r) => r.email),
         groups: resolvedGroups.map((g) => g.name),
         subject,
@@ -208,6 +428,7 @@ export class Mailer {
 
       return {
         status: "sent",
+        provider,
         recipientCount: recipients.length,
         recipients: recipients.map((r) => r.email),
         groups: resolvedGroups,
@@ -217,6 +438,7 @@ export class Mailer {
     } catch (err) {
       await this.store.appendLog({
         scheduleId,
+        provider,
         to: recipients.map((r) => r.email),
         groups: resolvedGroups.map((g) => g.name),
         subject,

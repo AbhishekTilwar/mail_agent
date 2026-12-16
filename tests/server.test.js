@@ -8,6 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createApp } from "../src/index.js";
 import { FirestoreStore } from "../src/firebaseStore.js";
+import { Mailer } from "../src/mailer.js";
+import { loadConfig } from "../src/config.js";
 import { buildScheduleSpec } from "../src/scheduler.js";
 
 function createMockFirestore() {
@@ -174,6 +176,84 @@ test("FirestoreStore supports groups, schedules, and logs CRUD", async () => {
 
   assert.equal(await store.deleteSchedule(schedule.id), true);
   assert.equal(await store.deleteGroup(group.id), true);
+});
+
+test("Mailer supports Brevo, Resend, and Webhook HTTPS providers", async () => {
+  const mockDb = createMockFirestore();
+  const store = new FirestoreStore({ collectionPrefix: "mail_" }, mockDb);
+  await store.init();
+
+  const requests = [];
+  const fakeFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, method: init.method ?? "GET", headers: init.headers, body });
+    if (url.includes("/v3/account")) {
+      return new Response(JSON.stringify({ email: "owner@example.com" }), { status: 200 });
+    }
+    if (url.includes("/v3/smtp/email")) {
+      return new Response(JSON.stringify({ messageId: "<brevo-1>" }), { status: 201 });
+    }
+    if (url.includes("/domains")) {
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    if (url.includes("/emails")) {
+      return new Response(JSON.stringify({ id: "resend-1" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, email: "gas@gmail.com", messageId: "gas-1" }), { status: 200 });
+  };
+
+  // Brevo
+  const brevoMailer = new Mailer(
+    loadConfig({ brevoApiKey: "xkeysib-test", mailFrom: "Mail Agent <sender@example.com>" }),
+    store,
+    null,
+    fakeFetch
+  );
+  assert.equal((await brevoMailer.verifyConnection()).provider, "brevo");
+  const brevoSent = await brevoMailer.sendEmail({
+    to: "user@example.com",
+    subject: "Brevo Hello",
+    text: "Hi via Brevo",
+  });
+  assert.equal(brevoSent.provider, "brevo");
+  assert.equal(brevoSent.results[0].messageId, "<brevo-1>");
+
+  // Resend
+  const resendMailer = new Mailer(
+    loadConfig({ resendApiKey: "re_test", mailFrom: "Mail Agent <sender@example.com>" }),
+    store,
+    null,
+    fakeFetch
+  );
+  assert.equal((await resendMailer.verifyConnection()).provider, "resend");
+  const resendSent = await resendMailer.sendEmail({
+    to: "user@example.com",
+    subject: "Resend Hello",
+    text: "Hi via Resend",
+  });
+  assert.equal(resendSent.provider, "resend");
+  assert.equal(resendSent.results[0].messageId, "resend-1");
+
+  // Webhook (Google Apps Script)
+  const webhookMailer = new Mailer(
+    loadConfig({
+      mailWebhookUrl: "https://script.google.com/macros/s/demo/exec",
+      mailWebhookSecret: "sec123",
+      mailFrom: "Mail Agent <sender@gmail.com>",
+    }),
+    store,
+    null,
+    fakeFetch
+  );
+  assert.equal((await webhookMailer.verifyConnection()).provider, "webhook");
+  const webhookSent = await webhookMailer.sendEmail({
+    to: "user@example.com",
+    subject: "Webhook Hello",
+    text: "Hi via GAS",
+  });
+  assert.equal(webhookSent.provider, "webhook");
+  assert.equal(webhookSent.results[0].messageId, "gas-1");
+  assert.equal(requests.at(-1).body.secret, "sec123");
 });
 
 test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer", async () => {

@@ -49,17 +49,59 @@ Collections created automatically (with default prefix `mailing_`):
 
 ---
 
-## 3. SMTP Setup (Nodemailer)
+## 3. Mail Provider Setup (Render Free Tier vs SMTP)
 
-Example using **Gmail** (requires 2FA + an App Password):
+> **Render Free Tier Note:** Render blocks outbound SMTP ports (`25`, `465`, `587`) on Free Web Services. To send emails from Render's Free Tier, use one of the **HTTPS (`port 443`)** options below (or upgrade Render to Starter to use `SMTP_*` directly).
+
+### Option A: Brevo HTTPS API (Free 300 emails/day, works with Gmail sender)
+1. Create a free account at [Brevo](https://www.brevo.com/) and verify your Gmail under **Senders & IP → Senders**.
+2. Create an API key under **SMTP & API → API Keys**.
+3. Set in Render:
+   - `BREVO_API_KEY=xkeysib-...`
+   - `MAIL_FROM="Mail Agent <yourname@gmail.com>"`
+
+### Option B: Google Apps Script Web App (100% Free, sends directly from your Gmail)
+1. Open [script.google.com](https://script.google.com/) signed into your Gmail and create a **New project**:
+   ```javascript
+   const SECRET = "change-me-secret";
+
+   function doPost(e) {
+     const body = JSON.parse(e.postData.contents || "{}");
+     if (SECRET && body.secret !== SECRET) {
+       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Unauthorized" }))
+         .setMimeType(ContentService.MimeType.JSON);
+     }
+     if (body.action === "verify") {
+       return ContentService.createTextOutput(JSON.stringify({ ok: true, email: Session.getActiveUser().getEmail() }))
+         .setMimeType(ContentService.MimeType.JSON);
+     }
+     const opts = {};
+     if (body.html) opts.htmlBody = body.html;
+     if (body.cc?.length) opts.cc = body.cc.join(",");
+     if (body.bcc?.length) opts.bcc = body.bcc.join(",");
+     if (body.replyTo) opts.replyTo = body.replyTo;
+     if (body.senderName) opts.name = body.senderName;
+     GmailApp.sendEmail((body.to || []).join(","), body.subject || "", body.text || "", opts);
+     return ContentService.createTextOutput(JSON.stringify({ ok: true, messageId: "gas-" + Date.now() }))
+       .setMimeType(ContentService.MimeType.JSON);
+   }
+   ```
+2. Click **Deploy → New deployment → Web app** (*Execute as: Me*, *Who has access: Anyone*), authorize Gmail, and copy the Web App URL.
+3. Set in Render:
+   - `MAIL_WEBHOOK_URL=https://script.google.com/macros/s/.../exec`
+   - `MAIL_WEBHOOK_SECRET=change-me-secret`
+
+### Option C: Resend HTTPS API (Free 100 emails/day)
+- `RESEND_API_KEY=re_...`
+- `MAIL_FROM="Mail Agent <you@yourdomain.com>"`
+
+### Option D: Nodemailer SMTP (Local dev or Render Paid plans)
 - `SMTP_HOST=smtp.gmail.com`
 - `SMTP_PORT=587`
 - `SMTP_SECURE=false`
 - `SMTP_USER=yourname@gmail.com`
 - `SMTP_PASS=your-16-char-app-password`
 - `SMTP_FROM="Your Name <yourname@gmail.com>"`
-
-You can also use Resend, Brevo, SendGrid, Postmark, or any standard SMTP provider.
 
 ---
 

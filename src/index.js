@@ -56,6 +56,8 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
       service: "mailing-mcp",
       status: "running",
       storageBackend: store.backend,
+      mailProvider: mailer.getProvider(),
+      mailConfigured: mailer.isConfigured(),
       smtpConfigured: mailer.isConfigured(),
       mcpEndpoint: mcpPath,
       authMode: config.auth.oauthPassword
@@ -79,6 +81,8 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
     res.json({
       status: "ok",
       storageBackend: store.backend,
+      mailProvider: mailer.getProvider(),
+      mailConfigured: mailer.isConfigured(),
       smtpConfigured: mailer.isConfigured(),
       activeSchedules: schedules.filter((s) => s.enabled && s.status !== "completed").length,
       uptimeSeconds: Math.floor(process.uptime()),

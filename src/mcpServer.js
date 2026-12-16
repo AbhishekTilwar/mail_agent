@@ -42,9 +42,9 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
   server.registerTool(
     "verify_smtp",
     {
-      title: "Verify SMTP Configuration",
+      title: "Verify Mail Configuration",
       description:
-        "Verify the Nodemailer SMTP connection and optionally send a quick test email to verify delivery.",
+        "Verify the mail connection (Brevo/Resend/Webhook HTTPS API or Nodemailer SMTP) and optionally send a quick test email to verify delivery.",
       inputSchema: {
         testRecipient: z
           .string()
