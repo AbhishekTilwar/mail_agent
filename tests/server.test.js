@@ -1,0 +1,363 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createApp } from "../src/index.js";
+import { FirestoreStore } from "../src/firebaseStore.js";
+import { buildScheduleSpec } from "../src/scheduler.js";
+
+function createMockFirestore() {
+  const collections = new Map();
+
+  function getColData(name) {
+    if (!collections.has(name)) {
+      collections.set(name, new Map());
+    }
+    return collections.get(name);
+  }
+
+  function makeQuery(colName, filters = [], orderField = null, orderDir = "asc", maxCount = null) {
+    return {
+      where(field, op, value) {
+        return makeQuery(colName, [...filters, { field, op, value }], orderField, orderDir, maxCount);
+      },
+      orderBy(field, dir = "asc") {
+        return makeQuery(colName, filters, field, dir, maxCount);
+      },
+      limit(n) {
+        return makeQuery(colName, filters, orderField, orderDir, n);
+      },
+      async get() {
+        let items = Array.from(getColData(colName).values()).map((d) => structuredClone(d));
+        for (const f of filters) {
+          if (f.op === "==") {
+            items = items.filter((item) => item[f.field] === f.value);
+          }
+        }
+        if (orderField) {
+          items.sort((a, b) => {
+            const va = a[orderField] ?? "";
+            const vb = b[orderField] ?? "";
+            if (va < vb) return orderDir === "desc" ? 1 : -1;
+            if (va > vb) return orderDir === "desc" ? -1 : 1;
+            return 0;
+          });
+        }
+        if (typeof maxCount === "number") {
+          items = items.slice(0, maxCount);
+        }
+        return {
+          empty: items.length === 0,
+          docs: items.map((item) => ({ data: () => item })),
+        };
+      },
+    };
+  }
+
+  return {
+    collection(colName) {
+      return {
+        ...makeQuery(colName),
+        doc(id) {
+          return {
+            async get() {
+              const data = getColData(colName).get(id);
+              return {
+                exists: Boolean(data),
+                data: () => (data ? structuredClone(data) : undefined),
+              };
+            },
+            async set(value) {
+              getColData(colName).set(id, structuredClone(value));
+            },
+            async delete() {
+              getColData(colName).delete(id);
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+function createMockTransport() {
+  const sent = [];
+  return {
+    sent,
+    async verify() {
+      return true;
+    },
+    async sendMail(mailOptions) {
+      sent.push(mailOptions);
+      return {
+        messageId: `<msg-${sent.length}@mock.local>`,
+        accepted: Array.isArray(mailOptions.to) ? mailOptions.to : [mailOptions.to],
+        rejected: [],
+      };
+    },
+  };
+}
+
+test("buildScheduleSpec builds valid cron expressions and rejects invalid inputs", () => {
+  const daily = buildScheduleSpec({ frequency: "daily", time: "08:30", timezone: "Asia/Kolkata" });
+  assert.equal(daily.cronExpression, "30 8 * * *");
+  assert.equal(daily.timezone, "Asia/Kolkata");
+
+  const weekly = buildScheduleSpec({
+    frequency: "weekly",
+    time: "14:05",
+    dayOfWeek: ["mon", "fri"],
+    timezone: "UTC",
+  });
+  assert.equal(weekly.cronExpression, "5 14 * * 1,5");
+
+  const monthly = buildScheduleSpec({
+    frequency: "monthly",
+    time: "10:00",
+    dayOfMonth: 15,
+    timezone: "UTC",
+  });
+  assert.equal(monthly.cronExpression, "0 10 15 * *");
+
+  assert.throws(() => buildScheduleSpec({ frequency: "daily", time: "25:00" }), /Invalid time/);
+  assert.throws(() => buildScheduleSpec({ frequency: "daily", timezone: "Mars/Olympus" }), /Invalid IANA timezone/);
+});
+
+test("FirestoreStore supports groups, schedules, and logs CRUD", async () => {
+  const mockDb = createMockFirestore();
+  const store = new FirestoreStore({ collectionPrefix: "test_" }, mockDb);
+  await store.init();
+
+  const { group, created } = await store.upsertGroup({
+    name: "Engineering",
+    description: "Dev team",
+    recipients: [
+      { email: "alice@example.com", name: "Alice" },
+      "bob@example.com",
+      "ALICE@example.com",
+    ],
+  });
+  assert.equal(created, true);
+  assert.equal(group.recipients.length, 2);
+
+  const updated = await store.updateGroup("engineering", {
+    addRecipients: ["carol@example.com"],
+    removeEmails: ["bob@example.com"],
+  });
+  assert.deepEqual(
+    updated.recipients.map((r) => r.email),
+    ["alice@example.com", "carol@example.com"]
+  );
+
+  const schedule = await store.addSchedule({
+    name: "Daily Digest",
+    to: ["alice@example.com"],
+    groupIds: [group.id],
+    subject: "Digest",
+    text: "Hello",
+    frequency: "daily",
+    cronExpression: "0 9 * * *",
+    timezone: "UTC",
+    enabled: true,
+    status: "active",
+  });
+  assert.ok(schedule.id.startsWith("sch_"));
+
+  await store.appendLog({ to: ["alice@example.com"], subject: "Digest", status: "sent" });
+  const logs = await store.listLogs(10);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].status, "sent");
+
+  assert.equal(await store.deleteSchedule(schedule.id), true);
+  assert.equal(await store.deleteGroup(group.id), true);
+});
+
+test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mailing-mcp-test-"));
+  const mockTransport = createMockTransport();
+  const mockDb = createMockFirestore();
+  const store = new FirestoreStore({ collectionPrefix: "int_" }, mockDb);
+  await store.init();
+
+  const { app, scheduler, mcpPath } = await createApp(
+    {
+      dataDir: tmpDir,
+      smtpHost: "smtp.example.com",
+      smtpPort: 587,
+      smtpUser: "sender@example.com",
+      smtpPass: "secret",
+      smtpFrom: "Mailer <sender@example.com>",
+      oauthPassword: "super-secret-password",
+      defaultTimezone: "UTC",
+    },
+    { store, transport: mockTransport }
+  );
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Health endpoint
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.status, "ok");
+    assert.equal(health.storageBackend, "firebase");
+    assert.equal(health.smtpConfigured, true);
+
+    // 2. Unauthenticated MCP probe should return 401 with WWW-Authenticate
+    const unauthRes = await fetch(`${baseUrl}${mcpPath}`, { method: "POST" });
+    assert.equal(unauthRes.status, 401);
+    assert.match(unauthRes.headers.get("www-authenticate") ?? "", /oauth-protected-resource/);
+
+    // 3. OAuth 2.1 discovery + DCR + PKCE flow
+    const metaRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    assert.equal(metaRes.status, 200);
+    const meta = await metaRes.json();
+    assert.equal(meta.token_endpoint, `${baseUrl}/oauth/token`);
+
+    const regRes = await fetch(meta.registration_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Test Client",
+        redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const reg = await regRes.json();
+
+    const codeVerifier = crypto.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto.createHash("sha256").update(codeVerifier).digest("base64url");
+    const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+
+    const authFormRes = await fetch(meta.authorization_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+      body: new URLSearchParams({
+        password: "super-secret-password",
+        client_id: reg.client_id,
+        redirect_uri: redirectUri,
+        state: "xyz123",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        scope: "mcp:tools",
+      }),
+    });
+    assert.equal(authFormRes.status, 302);
+    const location = new URL(authFormRes.headers.get("location"));
+    const authCode = location.searchParams.get("code");
+    assert.ok(authCode);
+    assert.equal(location.searchParams.get("state"), "xyz123");
+
+    const tokenRes = await fetch(meta.token_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        redirect_uri: redirectUri,
+        code_verifier: codeVerifier,
+        client_id: reg.client_id,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokenData = await tokenRes.json();
+    assert.ok(tokenData.access_token);
+
+    // 4. Connect real MCP Client over Streamable HTTP using the OAuth Bearer token
+    const client = new Client({ name: "test-mcp-client", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}${mcpPath}`), {
+      requestInit: {
+        headers: {
+          Authorization: `Bearer ${tokenData.access_token}`,
+        },
+      },
+    });
+    await client.connect(transport);
+
+    const toolsList = await client.listTools();
+    const toolNames = toolsList.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("send_email"));
+    assert.ok(toolNames.includes("create_group"));
+    assert.ok(toolNames.includes("schedule_email"));
+
+    // Create a group
+    const groupRes = await client.callTool({
+      name: "create_group",
+      arguments: {
+        name: "Daily Team",
+        recipients: [
+          { email: "a@example.com", name: "Alice" },
+          { email: "b@example.com", name: "Bob" },
+        ],
+      },
+    });
+    const groupPayload = JSON.parse(groupRes.content[0].text);
+    assert.equal(groupPayload.created, true);
+
+    // Send an immediate email to the group using BCC mode
+    const sendRes = await client.callTool({
+      name: "send_email",
+      arguments: {
+        groupNames: "Daily Team",
+        subject: "Immediate Hello",
+        text: "Hi everyone!",
+        sendMode: "bcc",
+      },
+    });
+    const sendPayload = JSON.parse(sendRes.content[0].text);
+    assert.equal(sendPayload.status, "sent");
+    assert.equal(sendPayload.recipientCount, 2);
+    assert.equal(mockTransport.sent.length, 1);
+    assert.equal(mockTransport.sent[0].bcc.length, 2);
+
+    // Schedule a daily email
+    const schedRes = await client.callTool({
+      name: "schedule_email",
+      arguments: {
+        name: "Morning Update",
+        groupNames: "Daily Team",
+        to: "c@example.com",
+        subject: "Daily Update",
+        text: "Good morning!",
+        frequency: "daily",
+        time: "09:00",
+        timezone: "Asia/Kolkata",
+      },
+    });
+    const schedPayload = JSON.parse(schedRes.content[0].text);
+    assert.equal(schedPayload.cronExpression, "0 9 * * *");
+    assert.ok(schedPayload.nextRunAt);
+
+    // Trigger schedule immediately
+    const trigRes = await client.callTool({
+      name: "trigger_schedule_now",
+      arguments: { id: schedPayload.id },
+    });
+    const trigPayload = JSON.parse(trigRes.content[0].text);
+    assert.equal(trigPayload.sendResult.recipientCount, 3);
+    assert.equal(mockTransport.sent.length, 2);
+
+    // Check logs
+    const logsRes = await client.callTool({
+      name: "get_email_logs",
+      arguments: { limit: 10 },
+    });
+    const logsPayload = JSON.parse(logsRes.content[0].text);
+    assert.equal(logsPayload.count, 2);
+
+    await transport.close();
+  } finally {
+    scheduler.shutdown();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
