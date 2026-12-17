@@ -25,5 +25,15 @@ services:
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: MAIL_REPLY_CHECK_URL
+        sync: false
+      - key: MAIL_WEBHOOK_SECRET
+        sync: false
+      - key: KEEP_ALIVE_MINUTES
+        value: "10"
       - key: OAUTH_PASSWORD
         sync: false

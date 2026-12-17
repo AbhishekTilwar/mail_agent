@@ -34,11 +34,55 @@ export function loadConfig(overrides = {}) {
   const resendApiKey = overrides.resendApiKey ?? process.env.RESEND_API_KEY ?? "";
   const mailWebhookUrl = overrides.mailWebhookUrl ?? process.env.MAIL_WEBHOOK_URL ?? "";
   const mailWebhookSecret = overrides.mailWebhookSecret ?? process.env.MAIL_WEBHOOK_SECRET ?? "";
+  const mailReplyCheckUrl =
+    overrides.mailReplyCheckUrl ?? process.env.MAIL_REPLY_CHECK_URL ?? mailWebhookUrl;
   const mailProvider = String(
     overrides.mailProvider ?? process.env.MAIL_PROVIDER ?? "auto"
   )
     .trim()
     .toLowerCase();
+
+  const groqApiKey = overrides.groqApiKey ?? process.env.GROQ_API_KEY ?? "";
+  const xaiApiKey = overrides.xaiApiKey ?? process.env.XAI_API_KEY ?? "";
+  const genericLlmKey = overrides.llmApiKey ?? process.env.LLM_API_KEY ?? "";
+  const llmApiKey = groqApiKey || xaiApiKey || genericLlmKey;
+  const inferredLlmProvider = groqApiKey
+    ? "groq"
+    : xaiApiKey
+    ? "xai"
+    : llmApiKey.startsWith("gsk_")
+    ? "groq"
+    : llmApiKey.startsWith("xai-")
+    ? "xai"
+    : "openai-compatible";
+  const llmBaseUrl = (
+    overrides.llmBaseUrl ??
+    process.env.LLM_BASE_URL ??
+    (inferredLlmProvider === "groq"
+      ? "https://api.groq.com/openai/v1"
+      : inferredLlmProvider === "xai"
+      ? "https://api.x.ai/v1"
+      : "https://api.openai.com/v1")
+  ).replace(/\/+$/, "");
+  const llmModel =
+    overrides.llmModel ??
+    process.env.LLM_MODEL ??
+    process.env.GROQ_MODEL ??
+    (inferredLlmProvider === "groq"
+      ? "llama-3.3-70b-versatile"
+      : inferredLlmProvider === "xai"
+      ? "grok-3-mini"
+      : "gpt-4o-mini");
+
+  const defaultKeepAlive = publicUrl.startsWith("https://") ? 10 : 0;
+  const keepAliveMinutes = parseIntOr(
+    overrides.keepAliveMinutes ?? process.env.KEEP_ALIVE_MINUTES,
+    defaultKeepAlive
+  );
+  const replyCheckMinutes = parseIntOr(
+    overrides.replyCheckMinutes ?? process.env.REPLY_CHECK_MINUTES,
+    5
+  );
 
   const oauthPassword = overrides.oauthPassword ?? process.env.OAUTH_PASSWORD ?? "";
   const mcpApiKey = overrides.mcpApiKey ?? process.env.MCP_API_KEY ?? "";
@@ -81,6 +125,20 @@ export function loadConfig(overrides = {}) {
       clientEmail: firebaseClientEmail,
       privateKey: firebasePrivateKey,
       collectionPrefix: firebaseCollectionPrefix,
+      legacyCollection:
+        overrides.firebaseLegacyCollection ??
+        process.env.FIREBASE_LEGACY_COLLECTION ??
+        "emailList",
+    },
+    llm: {
+      provider: llmApiKey ? inferredLlmProvider : null,
+      apiKey: llmApiKey,
+      baseUrl: llmBaseUrl,
+      model: llmModel,
+    },
+    keepAlive: {
+      intervalMinutes: keepAliveMinutes,
+      replyCheckMinutes,
     },
     mail: {
       provider: mailProvider,
@@ -95,6 +153,7 @@ export function loadConfig(overrides = {}) {
       resendApiKey,
       webhookUrl: mailWebhookUrl,
       webhookSecret: mailWebhookSecret,
+      replyCheckUrl: mailReplyCheckUrl,
     },
     smtp: {
       host: overrides.smtpHost ?? process.env.SMTP_HOST ?? "",

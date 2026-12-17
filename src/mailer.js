@@ -1,5 +1,5 @@
 import nodemailer from "nodemailer";
-import { isValidEmail, normalizeEmail } from "./store.js";
+import { isValidEmail, normalizeEmail, sanitizeEmailInput } from "./store.js";
 
 function formatRecipient(r) {
   return r.name ? `"${r.name.replace(/"/g, '\\"')}" <${r.email}>` : r.email;
@@ -285,10 +285,11 @@ export class Mailer {
     const collected = new Map();
 
     const addOne = (item) => {
-      const email = String(typeof item === "string" ? item : item?.email ?? "").trim();
+      const rawEmail = typeof item === "string" ? item : item?.email ?? "";
+      const email = sanitizeEmailInput(rawEmail);
       const name = typeof item === "object" && item?.name ? String(item.name).trim() : "";
       if (!isValidEmail(email)) {
-        throw new Error(`Invalid email address: "${email}"`);
+        throw new Error(`Invalid email address: "${rawEmail}"`);
       }
       const key = normalizeEmail(email);
       const prev = collected.get(key);
@@ -340,6 +341,8 @@ export class Mailer {
     replyTo,
     sendMode = "to",
     scheduleId = null,
+    enrollmentId = null,
+    overrideReplied = false,
   }) {
     if (!subject || !String(subject).trim()) {
       throw new Error("Email subject is required.");
@@ -360,11 +363,36 @@ export class Mailer {
       throw new Error("MAIL_FROM or SMTP_FROM (or SMTP_USER) must be configured to send emails.");
     }
 
-    const { recipients, resolvedGroups } = await this.resolveRecipients({
+    const { recipients: resolvedRecipients, resolvedGroups } = await this.resolveRecipients({
       to,
       groupIds,
       groupNames,
     });
+
+    const skippedReplied = [];
+    const recipients = [];
+    for (const r of resolvedRecipients) {
+      if (!overrideReplied && typeof this.store.getContact === "function") {
+        const contact = await this.store.getContact(r.email);
+        if (contact && (contact.replied || contact.doNotEmail)) {
+          skippedReplied.push({
+            email: r.email,
+            repliedAt: contact.repliedAt ?? null,
+          });
+          continue;
+        }
+      }
+      recipients.push(r);
+    }
+
+    if (recipients.length === 0) {
+      return {
+        status: "skipped",
+        reason: "All resolved recipients have replied or opted out.",
+        skippedReplied,
+        groups: resolvedGroups,
+      };
+    }
 
     const ccList = normalizeToArray(cc).filter(Boolean);
     const bccList = normalizeToArray(bcc).filter(Boolean);
@@ -415,8 +443,15 @@ export class Mailer {
         results.push({ to: recipients.map((r) => r.email), ...info });
       }
 
+      if (typeof this.store.recordContactSent === "function") {
+        for (const r of recipients) {
+          await this.store.recordContactSent(r.email, { name: r.name });
+        }
+      }
+
       await this.store.appendLog({
         scheduleId,
+        enrollmentId,
         provider,
         to: recipients.map((r) => r.email),
         groups: resolvedGroups.map((g) => g.name),
@@ -431,6 +466,7 @@ export class Mailer {
         provider,
         recipientCount: recipients.length,
         recipients: recipients.map((r) => r.email),
+        ...(skippedReplied.length ? { skippedReplied } : {}),
         groups: resolvedGroups,
         sendMode,
         results,
@@ -438,6 +474,7 @@ export class Mailer {
     } catch (err) {
       await this.store.appendLog({
         scheduleId,
+        enrollmentId,
         provider,
         to: recipients.map((r) => r.email),
         groups: resolvedGroups.map((g) => g.name),
@@ -448,5 +485,68 @@ export class Mailer {
       });
       throw err;
     }
+  }
+
+  async checkReplies({ emails = [], sinceDays = 14 } = {}) {
+    const replyUrl = this.config.mail?.replyCheckUrl;
+    if (!replyUrl) {
+      return {
+        checked: false,
+        reason: "MAIL_REPLY_CHECK_URL (or MAIL_WEBHOOK_URL) is not configured.",
+        replies: [],
+      };
+    }
+
+    const cleanEmails = Array.from(
+      new Set(
+        emails
+          .map((e) => sanitizeEmailInput(e))
+          .filter((e) => isValidEmail(e))
+      )
+    );
+    if (cleanEmails.length === 0) {
+      return { checked: true, checkedCount: 0, replies: [] };
+    }
+
+    const res = await this._fetch(replyUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "checkReplies",
+        ...(this.config.mail.webhookSecret ? { secret: this.config.mail.webhookSecret } : {}),
+        emails: cleanEmails,
+        sinceDays,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `Reply check failed (${res.status})`);
+    }
+
+    const found = Array.isArray(data.replies) ? data.replies : [];
+    const marked = [];
+    for (const item of found) {
+      if (!item?.email || !isValidEmail(item.email)) continue;
+      const result = await this.store.markContactReplied(item.email, {
+        replied: true,
+        snippet: item.snippet ?? "",
+        subject: item.subject ?? "",
+        source: "gmail-check",
+        repliedAt: item.repliedAt ?? null,
+      });
+      marked.push({
+        email: item.email,
+        stoppedEnrollments: result.stoppedEnrollments,
+        subject: item.subject ?? "",
+      });
+    }
+
+    return {
+      checked: true,
+      checkedCount: cleanEmails.length,
+      repliesFound: marked.length,
+      replies: marked,
+    };
   }
 }

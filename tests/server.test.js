@@ -11,6 +11,7 @@ import { FirestoreStore } from "../src/firebaseStore.js";
 import { Mailer } from "../src/mailer.js";
 import { loadConfig } from "../src/config.js";
 import { buildScheduleSpec } from "../src/scheduler.js";
+import { parseDelayToMinutes } from "../src/strategyRunner.js";
 
 function createMockFirestore() {
   const collections = new Map();
@@ -263,7 +264,7 @@ test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer"
   const store = new FirestoreStore({ collectionPrefix: "int_" }, mockDb);
   await store.init();
 
-  const { app, scheduler, mcpPath } = await createApp(
+  const { app, stopAll, mcpPath } = await createApp(
     {
       dataDir: tmpDir,
       smtpHost: "smtp.example.com",
@@ -274,7 +275,7 @@ test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer"
       oauthPassword: "super-secret-password",
       defaultTimezone: "UTC",
     },
-    { store, transport: mockTransport }
+    { store, transport: mockTransport, startBackground: false }
   );
 
   const server = app.listen(0, "127.0.0.1");
@@ -442,7 +443,204 @@ test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer"
 
     await transport.close();
   } finally {
-    scheduler.shutdown();
+    stopAll();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Categories, legacy emailList import, Groq follow-up strategy, auto-enroll, and reply suppression", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mailing-mcp-strat-"));
+  const mockTransport = createMockTransport();
+  const mockDb = createMockFirestore();
+
+  // Seed legacy Firestore emailList collection (including stray space in email)
+  await mockDb.collection("emailList").doc("legacy1").set({
+    name: "Kanumuri Saranya",
+    email: "kanumuri .saranya@example.com",
+  });
+  await mockDb.collection("emailList").doc("legacy2").set({
+    name: "Rahul Sharma",
+    email: "rahul@example.com",
+  });
+
+  const store = new FirestoreStore({ collectionPrefix: "strat_" }, mockDb);
+  await store.init();
+
+  let llmCallCount = 0;
+  const fakeFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    if (url.includes("/chat/completions")) {
+      llmCallCount += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  subject: `Fresh angle #${llmCallCount} for ${body.model}`,
+                  text: `Unique AI body #${llmCallCount}`,
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (body.action === "checkReplies") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          replies: [
+            {
+              email: "rahul@example.com",
+              subject: "Re: Fresh angle",
+              snippet: "Interested! Let's talk tomorrow.",
+              repliedAt: new Date().toISOString(),
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  assert.equal(parseDelayToMinutes("immediate"), 0);
+  assert.equal(parseDelayToMinutes("2d"), 2880);
+  assert.equal(parseDelayToMinutes("1w"), 10080);
+  assert.equal(parseDelayToMinutes("1 month"), 43200);
+
+  const { app, strategyRunner, mcpPath, stopAll } = await createApp(
+    {
+      dataDir: tmpDir,
+      smtpHost: "smtp.example.com",
+      smtpPort: 587,
+      smtpUser: "sender@example.com",
+      smtpPass: "secret",
+      smtpFrom: "Mailer <sender@example.com>",
+      groqApiKey: "gsk_test_key",
+      mailReplyCheckUrl: "https://script.google.com/macros/s/reply/exec",
+      keepAliveMinutes: 0,
+    },
+    { store, transport: mockTransport, fetch: fakeFetch, startBackground: false }
+  );
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const client = new Client({ name: "strat-client", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}${mcpPath}`));
+    await client.connect(transport);
+
+    // 1. Inspect legacy emailList
+    const legacyRes = await client.callTool({ name: "list_legacy_email_list", arguments: {} });
+    const legacyPayload = JSON.parse(legacyRes.content[0].text);
+    assert.equal(legacyPayload.count, 2);
+    assert.equal(legacyPayload.contacts[0].cleanedEmail, "kanumuri.saranya@example.com");
+    assert.equal(legacyPayload.contacts[0].valid, true);
+
+    // 2. Import legacy contacts into "HR" category
+    const importRes = await client.callTool({
+      name: "import_legacy_email_list",
+      arguments: { targetGroup: "HR" },
+    });
+    const importPayload = JSON.parse(importRes.content[0].text);
+    assert.equal(importPayload.importedCount, 2);
+
+    // 3. Create follow-up strategy attached to "HR" (immediate, 2d, 1w, 1 month)
+    const stratRes = await client.callTool({
+      name: "create_strategy",
+      arguments: {
+        name: "HR Sequence",
+        group: "HR",
+        useAi: true,
+        aiContext: "Recruiting partnership outreach",
+        steps: [
+          { delay: "immediate", aiPrompt: "Warm initial intro" },
+          { delay: "2d", aiPrompt: "Polite 2-day bump with a new question" },
+          { delay: "1w", aiPrompt: "Share a case study angle" },
+          { delay: "1 month", aiPrompt: "Friendly final check-in" },
+        ],
+      },
+    });
+    const stratPayload = JSON.parse(stratRes.content[0].text);
+    assert.equal(stratPayload.created, true);
+    assert.equal(stratPayload.enrollmentSummary.enrolledCount, 2);
+    // Immediate step 0 should have sent to both HR contacts using Groq LLM
+    assert.equal(mockTransport.sent.length, 2);
+    assert.equal(llmCallCount, 2);
+
+    // 4. Add a new person to HR via add_contacts_to_group -> auto-enrolls & sends immediate step!
+    const addRes = await client.callTool({
+      name: "add_contacts_to_group",
+      arguments: {
+        group: "HR",
+        contacts: [{ email: "newhr@example.com", name: "Priya" }],
+      },
+    });
+    const addPayload = JSON.parse(addRes.content[0].text);
+    assert.equal(addPayload.addedCount, 1);
+    assert.equal(addPayload.enrollmentSummary.enrolledCount, 1);
+    assert.equal(mockTransport.sent.length, 3);
+    assert.equal(llmCallCount, 3);
+
+    // 5. Check replies -> marks rahul@example.com as replied and stops their enrollment
+    const replyRes = await client.callTool({ name: "check_replies", arguments: {} });
+    const replyPayload = JSON.parse(replyRes.content[0].text);
+    assert.equal(replyPayload.repliesFound, 1);
+
+    const rahulEnr = await store.listEnrollments({ email: "rahul@example.com" });
+    assert.equal(rahulEnr[0].status, "replied");
+
+    // 6. Webhook reply for kanumuri.saranya@example.com
+    const webhookRes = await fetch(`${baseUrl}/webhooks/reply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: [
+          {
+            From: { Address: "kanumuri.saranya@example.com" },
+            Subject: "Re: Intro",
+            RawTextBody: "Thanks, let's connect.",
+          },
+        ],
+      }),
+    });
+    assert.equal(webhookRes.status, 200);
+
+    // 7. Sending to whole "HR" category should skip both replied contacts and only send to newhr@example.com!
+    const groupSendRes = await client.callTool({
+      name: "send_email",
+      arguments: {
+        groupNames: "HR",
+        subject: "Quick update",
+        text: "Update for active contacts",
+        sendMode: "individual",
+      },
+    });
+    const groupSendPayload = JSON.parse(groupSendRes.content[0].text);
+    assert.equal(groupSendPayload.recipientCount, 1);
+    assert.deepEqual(groupSendPayload.recipients, ["newhr@example.com"]);
+    assert.equal(groupSendPayload.skippedReplied.length, 2);
+
+    // Verify step 1 due simulation for newhr@example.com generates a different follow-up
+    const newhrEnr = await store.listEnrollments({ email: "newhr@example.com" });
+    await store.updateEnrollment(newhrEnr[0].id, {
+      nextSendAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const tickRes = await strategyRunner.processDueEnrollments({ forceReplyCheck: false });
+    assert.equal(tickRes.processedCount, 1);
+    assert.equal(tickRes.processed[0].stepIndex, 1);
+    assert.equal(llmCallCount, 4);
+
+    await transport.close();
+  } finally {
+    stopAll();
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

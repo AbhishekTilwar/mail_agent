@@ -4,15 +4,15 @@ A remote **Model Context Protocol (MCP)** server built with Node.js, `@modelcont
 
 ## Features
 
-- **Send emails immediately** (`send_email`) to one person, multiple people, or saved recipient groups (`to`, `bcc`, or `individual` per-recipient mode).
-- **Manage recipient groups** (`create_group`, `list_groups`, `update_group`, `delete_group`).
-- **Schedule emails** (`schedule_email`, `list_schedules`, `update_schedule`, `delete_schedule`, `trigger_schedule_now`):
-  - `once` (specific ISO date/time)
-  - `daily` (e.g. `09:00` in your timezone)
-  - `weekly` (specific day(s) of week)
-  - `monthly` (specific day of month)
-  - `cron` (custom 5-field cron expression)
-- **Firebase Firestore storage**: Groups, schedules, and delivery logs (`get_email_logs`) persist across Render restarts and redeploys (falls back to local `./data/store.json` if Firebase env vars are not set).
+- **Category-based groups & legacy import** (`create_group`, `add_contacts_to_group`, `list_groups`, `update_group`, `delete_group`, `list_legacy_email_list`, `import_legacy_email_list`) — organize contacts into categories like `HR` and `Leads`.
+- **Automated follow-up strategies** (`create_strategy`, `list_strategies`, `enroll_group_in_strategy`, `list_enrollments`, `update_enrollment`):
+  - Multi-step delays like `immediate`, `2d`, `1w`, `1 month` that **auto-enroll new contacts** added to a category.
+  - **Groq / xAI Grok LLM generation** (`GROQ_API_KEY` or `XAI_API_KEY`) writes a fresh, non-repetitive email for each step based on previous sent history.
+- **Reply detection & suppression** (`check_replies`, `mark_replied`, `POST /webhooks/reply`):
+  - Automatically stops follow-ups and skips future sends when someone replies.
+- **Send emails immediately or on cron** (`send_email`, `schedule_email`, `list_schedules`, `update_schedule`, `delete_schedule`, `trigger_schedule_now`).
+- **Firebase Firestore storage**: Groups, contacts, strategies, enrollments, schedules, and delivery logs (`get_email_logs`) persist across Render restarts and redeploys (falls back to local `./data/store.json` if Firebase env vars are not set).
+- **Keep-Alive**: Built-in self-ping (`KEEP_ALIVE_MINUTES=10`) plus `/cron/tick` endpoint.
 - **Built-in OAuth 2.1 + PKCE** (`OAUTH_PASSWORD`): Securely connect ChatGPT's Custom MCP Connector without needing an external auth provider.
 
 ---
@@ -60,20 +60,38 @@ Collections created automatically (with default prefix `mailing_`):
    - `BREVO_API_KEY=xkeysib-...`
    - `MAIL_FROM="Mail Agent <yourname@gmail.com>"`
 
-### Option B: Google Apps Script Web App (100% Free, sends directly from your Gmail)
+### Option B: Google Apps Script Web App (Send Gmail + Auto-Check Replies + Keep Render Awake)
 1. Open [script.google.com](https://script.google.com/) signed into your Gmail and create a **New project**:
    ```javascript
    const SECRET = "change-me-secret";
+   const RENDER_TICK_URL = "https://mail-agent-sqez.onrender.com/cron/tick";
 
    function doPost(e) {
      const body = JSON.parse(e.postData.contents || "{}");
      if (SECRET && body.secret !== SECRET) {
-       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Unauthorized" }))
-         .setMimeType(ContentService.MimeType.JSON);
+       return jsonOut({ ok: false, error: "Unauthorized" });
      }
      if (body.action === "verify") {
-       return ContentService.createTextOutput(JSON.stringify({ ok: true, email: Session.getActiveUser().getEmail() }))
-         .setMimeType(ContentService.MimeType.JSON);
+       return jsonOut({ ok: true, email: Session.getActiveUser().getEmail() });
+     }
+     if (body.action === "checkReplies") {
+       const emails = Array.isArray(body.emails) ? body.emails : [];
+       const days = Number(body.sinceDays || 14);
+       const replies = [];
+       for (const addr of emails) {
+         const threads = GmailApp.search(`from:${addr} in:inbox newer_than:${days}d`, 0, 1);
+         if (threads.length > 0) {
+           const msgs = threads[0].getMessages();
+           const lastMsg = msgs[msgs.length - 1];
+           replies.push({
+             email: addr,
+             repliedAt: lastMsg.getDate().toISOString(),
+             subject: lastMsg.getSubject(),
+             snippet: lastMsg.getPlainBody().slice(0, 300),
+           });
+         }
+       }
+       return jsonOut({ ok: true, replies });
      }
      const opts = {};
      if (body.html) opts.htmlBody = body.html;
@@ -82,14 +100,27 @@ Collections created automatically (with default prefix `mailing_`):
      if (body.replyTo) opts.replyTo = body.replyTo;
      if (body.senderName) opts.name = body.senderName;
      GmailApp.sendEmail((body.to || []).join(","), body.subject || "", body.text || "", opts);
-     return ContentService.createTextOutput(JSON.stringify({ ok: true, messageId: "gas-" + Date.now() }))
+     return jsonOut({ ok: true, messageId: "gas-" + Date.now() });
+   }
+
+   // Optional: Add a 5-minute Time-driven Trigger on keepAliveTick in Apps Script
+   function keepAliveTick() {
+     UrlFetchApp.fetch(RENDER_TICK_URL, { method: "post", muteHttpExceptions: true });
+   }
+
+   function jsonOut(obj) {
+     return ContentService.createTextOutput(JSON.stringify(obj))
        .setMimeType(ContentService.MimeType.JSON);
    }
    ```
 2. Click **Deploy → New deployment → Web app** (*Execute as: Me*, *Who has access: Anyone*), authorize Gmail, and copy the Web App URL.
 3. Set in Render:
-   - `MAIL_WEBHOOK_URL=https://script.google.com/macros/s/.../exec`
-   - `MAIL_WEBHOOK_SECRET=change-me-secret`
+   - If using **Brevo** to send and Apps Script only to check Gmail replies: set `MAIL_REPLY_CHECK_URL=https://script.google.com/macros/s/.../exec` and `MAIL_WEBHOOK_SECRET=change-me-secret`.
+   - If using Apps Script to both send and check replies: set `MAIL_WEBHOOK_URL` instead.
+
+### Groq / xAI Grok LLM (For Unique Follow-up Emails)
+- Set `GROQ_API_KEY=gsk_...` (default model `llama-3.3-70b-versatile`) or `XAI_API_KEY=xai-...` (default model `grok-3-mini`).
+- Every step in a strategy receives the previous emails sent to that recipient so the LLM writes a fresh angle instead of repeating itself.
 
 ### Option C: Resend HTTPS API (Free 100 emails/day)
 - `RESEND_API_KEY=re_...`

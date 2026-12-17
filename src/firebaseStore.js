@@ -1,7 +1,14 @@
 import crypto from "node:crypto";
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
-import { dedupeRecipients, normalizeEmail } from "./store.js";
+import {
+  contactDocId,
+  dedupeRecipients,
+  isValidEmail,
+  mergeGroupUpdate,
+  normalizeEmail,
+  sanitizeEmailInput,
+} from "./store.js";
 
 function parseServiceAccount(raw) {
   const trimmed = String(raw ?? "").trim();
@@ -55,16 +62,28 @@ export class FirestoreStore {
     this.backend = "firebase";
     this.firebaseConfig = firebaseConfig;
     this.prefix = firebaseConfig.collectionPrefix ?? "mailing_";
+    this.legacyCollection = firebaseConfig.legacyCollection ?? "emailList";
     this.db = firestoreOverride ?? initFirebaseDb(firebaseConfig);
   }
 
   async init() {
-    // Verify Firestore connectivity on startup
     await this.db.collection(`${this.prefix}groups`).limit(1).get();
   }
 
   _groupsCol() {
     return this.db.collection(`${this.prefix}groups`);
+  }
+
+  _contactsCol() {
+    return this.db.collection(`${this.prefix}contacts`);
+  }
+
+  _strategiesCol() {
+    return this.db.collection(`${this.prefix}strategies`);
+  }
+
+  _enrollmentsCol() {
+    return this.db.collection(`${this.prefix}enrollments`);
   }
 
   _schedulesCol() {
@@ -75,7 +94,7 @@ export class FirestoreStore {
     return this.db.collection(`${this.prefix}logs`);
   }
 
-  // --- Groups ---
+  // --- Groups / Categories ---
 
   async listGroups() {
     const snap = await this._groupsCol().orderBy("createdAt", "asc").get();
@@ -97,7 +116,7 @@ export class FirestoreStore {
     return null;
   }
 
-  async upsertGroup({ name, description = "", recipients }) {
+  async upsertGroup({ name, description = "", recipients = [], defaultStrategyId = null }) {
     const cleanName = String(name).trim();
     if (!cleanName) throw new Error("Group name is required.");
 
@@ -106,16 +125,21 @@ export class FirestoreStore {
     const existing = await this.findGroup(cleanName);
 
     if (existing) {
+      const prevEmails = new Set((existing.recipients ?? []).map((r) => normalizeEmail(r.email)));
       const updated = {
         ...existing,
         name: cleanName,
         nameLower: cleanName.toLowerCase(),
         description: description ?? existing.description,
         recipients: deduped,
+        ...(defaultStrategyId !== undefined && defaultStrategyId !== null
+          ? { defaultStrategyId }
+          : {}),
         updatedAt: now,
       };
       await this._groupsCol().doc(existing.id).set(updated);
-      return { group: updated, created: false };
+      const addedRecipients = deduped.filter((r) => !prevEmails.has(normalizeEmail(r.email)));
+      return { group: updated, created: false, addedRecipients };
     }
 
     const group = {
@@ -124,58 +148,45 @@ export class FirestoreStore {
       nameLower: cleanName.toLowerCase(),
       description: String(description ?? "").trim(),
       recipients: deduped,
+      defaultStrategyId: defaultStrategyId || null,
       createdAt: now,
       updatedAt: now,
     };
     await this._groupsCol().doc(group.id).set(group);
-    return { group, created: true };
+    return { group, created: true, addedRecipients: [...deduped] };
   }
 
-  async updateGroup(
-    idOrName,
-    { name, description, addRecipients, removeEmails, replaceRecipients }
-  ) {
+  async updateGroup(idOrName, updates) {
     const group = await this.findGroup(idOrName);
     if (!group) {
       throw new Error(`Group "${idOrName}" not found.`);
     }
 
-    const next = { ...group };
+    let conflictGroup = null;
+    if (updates.name !== undefined) {
+      conflictGroup = await this.findGroup(String(updates.name).trim());
+    }
 
-    if (name !== undefined) {
-      const cleanName = String(name).trim();
-      if (!cleanName) throw new Error("Group name cannot be empty.");
-      const conflict = await this.findGroup(cleanName);
-      if (conflict && conflict.id !== group.id) {
+    const { updatedGroup } = mergeGroupUpdate(group, updates, (cleanName, id) => {
+      if (conflictGroup && conflictGroup.id !== id) {
         throw new Error(`Another group named "${cleanName}" already exists.`);
       }
-      next.name = cleanName;
-      next.nameLower = cleanName.toLowerCase();
-    }
+    });
 
-    if (description !== undefined) {
-      next.description = String(description).trim();
-    }
+    await this._groupsCol().doc(group.id).set(updatedGroup);
+    return updatedGroup;
+  }
 
-    let nextRecipients = [...(group.recipients ?? [])];
-    if (Array.isArray(replaceRecipients)) {
-      nextRecipients = dedupeRecipients(replaceRecipients);
-    } else {
-      if (Array.isArray(addRecipients) && addRecipients.length > 0) {
-        nextRecipients = dedupeRecipients([...nextRecipients, ...addRecipients]);
-      }
-      if (Array.isArray(removeEmails) && removeEmails.length > 0) {
-        const removeSet = new Set(removeEmails.map(normalizeEmail));
-        nextRecipients = nextRecipients.filter(
-          (r) => !removeSet.has(normalizeEmail(r.email))
-        );
-      }
+  async addContactsToGroup(idOrName, recipients) {
+    const group = await this.findGroup(idOrName);
+    if (!group) {
+      throw new Error(`Group "${idOrName}" not found.`);
     }
-
-    next.recipients = nextRecipients;
-    next.updatedAt = new Date().toISOString();
-    await this._groupsCol().doc(group.id).set(next);
-    return next;
+    const { updatedGroup, addedRecipients } = mergeGroupUpdate(group, {
+      addRecipients: recipients,
+    });
+    await this._groupsCol().doc(group.id).set(updatedGroup);
+    return { group: updatedGroup, addedRecipients };
   }
 
   async deleteGroup(idOrName) {
@@ -183,6 +194,239 @@ export class FirestoreStore {
     if (!group) return false;
     await this._groupsCol().doc(group.id).delete();
     return true;
+  }
+
+  // --- Contacts / Reply Suppression ---
+
+  async getContact(email) {
+    const id = contactDocId(email);
+    const doc = await this._contactsCol().doc(id).get();
+    return doc.exists ? doc.data() : null;
+  }
+
+  async listContacts({ repliedOnly = false } = {}) {
+    const snap = await this._contactsCol().get();
+    const all = snap.docs.map((d) => d.data());
+    return repliedOnly ? all.filter((c) => c.replied || c.doNotEmail) : all;
+  }
+
+  async markContactReplied(
+    email,
+    { replied = true, snippet = "", subject = "", source = "manual", repliedAt = null } = {}
+  ) {
+    const clean = sanitizeEmailInput(email);
+    if (!isValidEmail(clean)) {
+      throw new Error(`Invalid email address: "${email}"`);
+    }
+    const id = contactDocId(clean);
+    const key = normalizeEmail(clean);
+    const now = new Date().toISOString();
+    const existing = (await this.getContact(clean)) ?? {
+      id,
+      email: clean,
+      emailLower: key,
+      name: "",
+      totalSent: 0,
+      createdAt: now,
+    };
+
+    const next = {
+      ...existing,
+      email: clean,
+      emailLower: key,
+      replied: Boolean(replied),
+      doNotEmail: Boolean(replied),
+      repliedAt: replied ? repliedAt ?? now : null,
+      replySnippet: replied ? String(snippet ?? "").slice(0, 500) : "",
+      replySubject: replied ? String(subject ?? "").slice(0, 200) : "",
+      replySource: replied ? source : null,
+      updatedAt: now,
+    };
+    await this._contactsCol().doc(id).set(next);
+
+    let stoppedEnrollments = 0;
+    if (replied) {
+      const enrSnap = await this._enrollmentsCol()
+        .where("emailLower", "==", key)
+        .get();
+      for (const doc of enrSnap.docs) {
+        const enr = doc.data();
+        if (enr.status === "active") {
+          await this._enrollmentsCol().doc(doc.id).set({
+            ...enr,
+            status: "replied",
+            stoppedReason: `Replied (${source})`,
+            updatedAt: now,
+          });
+          stoppedEnrollments += 1;
+        }
+      }
+    }
+
+    return { contact: next, stoppedEnrollments };
+  }
+
+  async recordContactSent(email, { name = "" } = {}) {
+    const clean = sanitizeEmailInput(email);
+    const id = contactDocId(clean);
+    const key = normalizeEmail(clean);
+    const now = new Date().toISOString();
+    const existing = (await this.getContact(clean)) ?? {
+      id,
+      email: clean,
+      emailLower: key,
+      name: "",
+      replied: false,
+      doNotEmail: false,
+      totalSent: 0,
+      createdAt: now,
+    };
+    const next = {
+      ...existing,
+      ...(name && !existing.name ? { name } : {}),
+      totalSent: (existing.totalSent ?? 0) + 1,
+      lastEmailedAt: now,
+      updatedAt: now,
+    };
+    await this._contactsCol().doc(id).set(next);
+    return next;
+  }
+
+  // --- Strategies ---
+
+  async listStrategies() {
+    const snap = await this._strategiesCol().orderBy("createdAt", "asc").get();
+    return snap.docs.map((doc) => doc.data());
+  }
+
+  async findStrategy(idOrName) {
+    if (!idOrName) return null;
+    const raw = String(idOrName).trim();
+    const byId = await this._strategiesCol().doc(raw).get();
+    if (byId.exists) return byId.data();
+
+    const byName = await this._strategiesCol()
+      .where("nameLower", "==", raw.toLowerCase())
+      .limit(1)
+      .get();
+    if (!byName.empty) return byName.docs[0].data();
+    return null;
+  }
+
+  async upsertStrategy(data) {
+    const cleanName = String(data.name ?? "").trim();
+    if (!cleanName) throw new Error("Strategy name is required.");
+    const now = new Date().toISOString();
+    const existing = await this.findStrategy(data.id || cleanName);
+
+    if (existing) {
+      const updated = {
+        ...existing,
+        ...data,
+        id: existing.id,
+        name: cleanName,
+        nameLower: cleanName.toLowerCase(),
+        updatedAt: now,
+      };
+      await this._strategiesCol().doc(existing.id).set(updated);
+      return { strategy: updated, created: false };
+    }
+
+    const strategy = {
+      id: `str_${crypto.randomUUID().slice(0, 8)}`,
+      ...data,
+      name: cleanName,
+      nameLower: cleanName.toLowerCase(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this._strategiesCol().doc(strategy.id).set(strategy);
+    return { strategy, created: true };
+  }
+
+  async deleteStrategy(idOrName) {
+    const found = await this.findStrategy(idOrName);
+    if (!found) return false;
+    await this._strategiesCol().doc(found.id).delete();
+    return true;
+  }
+
+  // --- Enrollments ---
+
+  async listEnrollments({ strategyId, groupId, status, email } = {}) {
+    const snap = await this._enrollmentsCol().orderBy("createdAt", "asc").get();
+    let list = snap.docs.map((doc) => doc.data());
+    if (strategyId) list = list.filter((e) => e.strategyId === strategyId);
+    if (groupId) list = list.filter((e) => e.groupId === groupId);
+    if (status) list = list.filter((e) => e.status === status);
+    if (email) {
+      const needle = normalizeEmail(email);
+      list = list.filter((e) => normalizeEmail(e.email) === needle);
+    }
+    return list;
+  }
+
+  async findEnrollment(id) {
+    if (!id) return null;
+    const doc = await this._enrollmentsCol().doc(String(id)).get();
+    return doc.exists ? doc.data() : null;
+  }
+
+  async findEnrollmentByStrategyAndEmail(strategyId, email) {
+    const needle = normalizeEmail(email);
+    const snap = await this._enrollmentsCol()
+      .where("emailLower", "==", needle)
+      .get();
+    const match = snap.docs
+      .map((d) => d.data())
+      .find((e) => e.strategyId === strategyId);
+    return match ?? null;
+  }
+
+  async addEnrollment(data) {
+    const now = new Date().toISOString();
+    const enrollment = {
+      id: `enr_${crypto.randomUUID().slice(0, 8)}`,
+      sentHistory: [],
+      lastSentAt: null,
+      lastError: null,
+      ...data,
+      emailLower: normalizeEmail(data.email),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this._enrollmentsCol().doc(enrollment.id).set(enrollment);
+    return enrollment;
+  }
+
+  async updateEnrollment(id, patch) {
+    const existing = await this.findEnrollment(id);
+    if (!existing) throw new Error(`Enrollment "${id}" not found.`);
+    const updated = {
+      ...existing,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    await this._enrollmentsCol().doc(id).set(updated);
+    return updated;
+  }
+
+  // --- Legacy emailList ---
+
+  async listLegacyEmailList() {
+    const snap = await this.db.collection(this.legacyCollection).get();
+    return snap.docs.map((doc) => {
+      const data = doc.data() ?? {};
+      const rawEmail = String(data.email ?? "");
+      const cleanedEmail = sanitizeEmailInput(rawEmail);
+      return {
+        id: doc.id,
+        name: String(data.name ?? "").trim(),
+        rawEmail,
+        cleanedEmail,
+        valid: isValidEmail(cleanedEmail),
+      };
+    });
   }
 
   // --- Schedules ---

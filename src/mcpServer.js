@@ -1,11 +1,15 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { sanitizeEmailInput } from "./store.js";
 
 const RecipientInput = z.union([
   z.string().email(),
   z.object({
     email: z.string().email(),
     name: z.string().optional(),
+    company: z.string().optional(),
+    notes: z.string().optional(),
+    tags: z.array(z.string()).optional(),
   }),
 ]);
 
@@ -32,19 +36,19 @@ function fail(err) {
   };
 }
 
-export function createMcpServer({ config, store, mailer, scheduler }) {
+export function createMcpServer({ config, store, mailer, scheduler, strategyRunner }) {
   const server = new McpServer({
     name: "mailing-mcp",
-    version: "1.0.0",
+    version: "1.1.0",
   });
 
-  // 1. Verify SMTP
+  // 1. Verify mail configuration
   server.registerTool(
     "verify_smtp",
     {
       title: "Verify Mail Configuration",
       description:
-        "Verify the mail connection (Brevo/Resend/Webhook HTTPS API or Nodemailer SMTP) and optionally send a quick test email to verify delivery.",
+        "Verify the active mail connection (Brevo/Resend/Webhook HTTPS API or Nodemailer SMTP) and optionally send a quick test email to verify delivery.",
       inputSchema: {
         testRecipient: z
           .string()
@@ -63,12 +67,12 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
         if (testRecipient) {
           const sent = await mailer.sendEmail({
             to: testRecipient,
-            subject: "Mailing MCP - SMTP Test",
-            text: `Your Mailing MCP server SMTP connection (${status.host}) is working properly.`,
+            subject: "Mailing MCP - Delivery Test",
+            text: `Your Mailing MCP server (${status.provider}) is working properly.`,
           });
-          return ok({ verified: true, smtp: status, testEmail: sent });
+          return ok({ verified: true, mail: status, testEmail: sent });
         }
-        return ok({ verified: true, smtp: status });
+        return ok({ verified: true, mail: status });
       } catch (err) {
         return fail(err);
       }
@@ -81,7 +85,7 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     {
       title: "Send Email",
       description:
-        "Send an email immediately via Nodemailer to one or more individuals ('to') and/or saved recipient groups ('groupIds' or 'groupNames').",
+        "Send an email immediately to one or more individuals ('to') and/or saved category groups ('groupIds' or 'groupNames'). Automatically skips contacts who have replied unless overrideReplied is true.",
       inputSchema: {
         to: z
           .union([RecipientInput, z.array(RecipientInput)])
@@ -90,11 +94,11 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
         groupIds: z
           .union([z.string(), z.array(z.string())])
           .optional()
-          .describe("One or more saved group IDs to send to."),
+          .describe("One or more saved group/category IDs to send to."),
         groupNames: z
           .union([z.string(), z.array(z.string())])
           .optional()
-          .describe("One or more saved group names to send to (e.g. 'daily-standup')."),
+          .describe("One or more saved group/category names to send to (e.g. 'HR', 'Leads')."),
         cc: z
           .union([z.string().email(), z.array(z.string().email())])
           .optional()
@@ -114,6 +118,11 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
           .describe(
             "'to': send one email with all recipients in To; 'bcc': hide recipients from each other via BCC; 'individual': send a separate email to each recipient."
           ),
+        overrideReplied: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Set true to send even if the recipient previously replied/opted out."),
       },
       annotations: {
         readOnlyHint: false,
@@ -131,42 +140,130 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 3. Create or upsert recipient group
+  // 3. Create or upsert recipient group/category
   server.registerTool(
     "create_group",
     {
-      title: "Create Recipient Group",
+      title: "Create Category / Group",
       description:
-        "Create (or replace if the same name exists) a reusable group of email recipients.",
+        "Create (or replace if the same name exists) a category/group of email recipients (e.g. 'HR', 'Leads'). Optionally attach a follow-up strategy.",
       inputSchema: {
-        name: z.string().min(1).describe("Group name, e.g. 'team' or 'newsletter'."),
-        description: z.string().optional().describe("Optional description of this group."),
+        name: z.string().min(1).describe("Category/group name, e.g. 'HR' or 'Leads'."),
+        description: z.string().optional().describe("Optional description of this category."),
         recipients: z
           .array(RecipientInput)
-          .min(1)
-          .describe("List of recipients (email strings or { email, name } objects)."),
+          .optional()
+          .default([])
+          .describe("Optional initial list of recipients (can be empty to add contacts later)."),
+        strategy: z
+          .string()
+          .optional()
+          .describe("Optional strategy ID or name to attach to this category."),
       },
       annotations: {
         readOnlyHint: false,
         idempotentHint: true,
       },
     },
-    async ({ name, description, recipients }) => {
+    async ({ name, description, recipients, strategy }) => {
       try {
-        const result = await store.upsertGroup({ name, description, recipients });
-        return ok(result);
+        let defaultStrategyId = null;
+        if (strategy) {
+          const found = await store.findStrategy(strategy);
+          if (!found) return fail(new Error(`Strategy "${strategy}" not found.`));
+          defaultStrategyId = found.id;
+        }
+        const result = await store.upsertGroup({
+          name,
+          description,
+          recipients,
+          ...(defaultStrategyId ? { defaultStrategyId } : {}),
+        });
+        let enrollmentSummary = null;
+        if (strategyRunner && result.group.defaultStrategyId && result.addedRecipients?.length) {
+          enrollmentSummary = await strategyRunner.enrollNewGroupMembers(
+            result.group,
+            result.addedRecipients
+          );
+        }
+        return ok({ ...result, ...(enrollmentSummary ? { enrollmentSummary } : {}) });
       } catch (err) {
         return fail(err);
       }
     }
   );
 
-  // 4. List groups
+  // 4. Add contacts to a group/category (auto-creates if requested + auto-enrolls in strategy)
+  server.registerTool(
+    "add_contacts_to_group",
+    {
+      title: "Add Contacts to Category",
+      description:
+        "Add one or more people ({ email, name, company }) to a category/group (e.g. 'HR', 'Leads'). Creates the category if missing and automatically enrolls newly added contacts into the category's follow-up strategy.",
+      inputSchema: {
+        group: z.string().min(1).describe("Category/group ID or name (e.g. 'HR', 'Leads')."),
+        contacts: z
+          .array(RecipientInput)
+          .min(1)
+          .describe("Contacts to add (email string or { email, name, company, notes })."),
+        createIfMissing: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Create the group automatically if it does not exist yet (default true)."),
+      },
+      annotations: {
+        readOnlyHint: false,
+      },
+    },
+    async ({ group, contacts, createIfMissing }) => {
+      try {
+        const existing = await store.findGroup(group);
+        let targetGroup;
+        let addedRecipients;
+
+        if (!existing) {
+          if (!createIfMissing) {
+            return fail(new Error(`Group "${group}" not found.`));
+          }
+          const created = await store.upsertGroup({
+            name: group,
+            recipients: contacts,
+          });
+          targetGroup = created.group;
+          addedRecipients = created.addedRecipients;
+        } else {
+          const added = await store.addContactsToGroup(existing.id, contacts);
+          targetGroup = added.group;
+          addedRecipients = added.addedRecipients;
+        }
+
+        let enrollmentSummary = null;
+        if (strategyRunner && targetGroup.defaultStrategyId && addedRecipients.length > 0) {
+          enrollmentSummary = await strategyRunner.enrollNewGroupMembers(
+            targetGroup,
+            addedRecipients
+          );
+        }
+
+        return ok({
+          group: targetGroup,
+          addedCount: addedRecipients.length,
+          addedRecipients,
+          ...(enrollmentSummary ? { enrollmentSummary } : {}),
+        });
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 5. List groups
   server.registerTool(
     "list_groups",
     {
-      title: "List Recipient Groups",
-      description: "List all saved recipient groups and their members.",
+      title: "List Categories / Groups",
+      description: "List all saved categories/groups, their members, and attached follow-up strategy.",
       inputSchema: {},
       annotations: {
         readOnlyHint: true,
@@ -182,13 +279,13 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 5. Update group
+  // 6. Update group
   server.registerTool(
     "update_group",
     {
-      title: "Update Recipient Group",
+      title: "Update Category / Group",
       description:
-        "Update a saved recipient group: rename it, change description, add recipients, remove emails, or replace the entire member list.",
+        "Update a saved category/group: rename it, change description, add/remove/replace members, or attach a strategy. Newly added members auto-enroll in the group's strategy.",
       inputSchema: {
         group: z.string().min(1).describe("Group ID or group name to update."),
         name: z.string().optional().describe("New group name."),
@@ -205,6 +302,11 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
           .array(RecipientInput)
           .optional()
           .describe("Replace all existing members with this list."),
+        defaultStrategyId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Attach or clear a default follow-up strategy ID."),
       },
       annotations: {
         readOnlyHint: false,
@@ -212,20 +314,30 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     },
     async ({ group, ...updates }) => {
       try {
+        const existing = await store.findGroup(group);
+        if (!existing) return fail(new Error(`Group "${group}" not found.`));
+        const prevEmails = new Set((existing.recipients ?? []).map((r) => r.email.toLowerCase()));
         const updated = await store.updateGroup(group, updates);
-        return ok(updated);
+        const added = (updated.recipients ?? []).filter(
+          (r) => !prevEmails.has(r.email.toLowerCase())
+        );
+        let enrollmentSummary = null;
+        if (strategyRunner && updated.defaultStrategyId && added.length > 0) {
+          enrollmentSummary = await strategyRunner.enrollNewGroupMembers(updated, added);
+        }
+        return ok({ group: updated, ...(enrollmentSummary ? { enrollmentSummary } : {}) });
       } catch (err) {
         return fail(err);
       }
     }
   );
 
-  // 6. Delete group
+  // 7. Delete group
   server.registerTool(
     "delete_group",
     {
-      title: "Delete Recipient Group",
-      description: "Delete a saved recipient group by ID or name.",
+      title: "Delete Category / Group",
+      description: "Delete a saved category/group by ID or name.",
       inputSchema: {
         group: z.string().min(1).describe("Group ID or name to delete."),
       },
@@ -247,13 +359,375 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 7. Schedule email
+  // 8. List legacy emailList collection in Firebase
+  server.registerTool(
+    "list_legacy_email_list",
+    {
+      title: "List Legacy Firebase emailList",
+      description:
+        "Inspect existing contacts in the legacy Firestore 'emailList' collection so you can review or import them into categories like 'HR' or 'Leads'.",
+      inputSchema: {},
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async () => {
+      try {
+        const contacts = await store.listLegacyEmailList();
+        return ok({ count: contacts.length, contacts });
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 9. Import legacy emailList into a category/group
+  server.registerTool(
+    "import_legacy_email_list",
+    {
+      title: "Import Legacy emailList to Category",
+      description:
+        "Import all or selected contacts from the legacy Firestore 'emailList' collection into a category/group (creating it if needed) and auto-enrolling them if the category has a strategy.",
+      inputSchema: {
+        targetGroup: z
+          .string()
+          .min(1)
+          .describe("Target category/group name or ID (e.g. 'HR' or 'Leads')."),
+        docIds: z
+          .array(z.string())
+          .optional()
+          .describe("Optional specific Firestore document IDs from emailList to import. Omit to import all."),
+        emails: z
+          .array(z.string())
+          .optional()
+          .describe("Optional specific email addresses from emailList to import."),
+      },
+      annotations: {
+        readOnlyHint: false,
+      },
+    },
+    async ({ targetGroup, docIds, emails }) => {
+      try {
+        const legacy = await store.listLegacyEmailList();
+        const idSet = docIds?.length ? new Set(docIds) : null;
+        const emailSet = emails?.length
+          ? new Set(emails.map((e) => sanitizeEmailInput(e).toLowerCase()))
+          : null;
+
+        const selected = legacy.filter((item) => {
+          if (idSet && !idSet.has(item.id)) return false;
+          if (emailSet && !emailSet.has(item.cleanedEmail.toLowerCase())) return false;
+          return true;
+        });
+
+        const validContacts = [];
+        const skippedInvalid = [];
+        for (const item of selected) {
+          if (!item.valid) {
+            skippedInvalid.push({ id: item.id, name: item.name, rawEmail: item.rawEmail });
+            continue;
+          }
+          validContacts.push({
+            email: item.cleanedEmail,
+            ...(item.name ? { name: item.name } : {}),
+          });
+        }
+
+        if (validContacts.length === 0) {
+          return ok({ importedCount: 0, skippedInvalid, message: "No valid contacts matched." });
+        }
+
+        const existingGroup = await store.findGroup(targetGroup);
+        let groupResult;
+        if (!existingGroup) {
+          const created = await store.upsertGroup({
+            name: targetGroup,
+            recipients: validContacts,
+          });
+          groupResult = { group: created.group, addedRecipients: created.addedRecipients };
+        } else {
+          groupResult = await store.addContactsToGroup(existingGroup.id, validContacts);
+        }
+
+        let enrollmentSummary = null;
+        if (
+          strategyRunner &&
+          groupResult.group.defaultStrategyId &&
+          groupResult.addedRecipients.length > 0
+        ) {
+          enrollmentSummary = await strategyRunner.enrollNewGroupMembers(
+            groupResult.group,
+            groupResult.addedRecipients
+          );
+        }
+
+        return ok({
+          group: groupResult.group.name,
+          importedCount: groupResult.addedRecipients.length,
+          skippedInvalid,
+          ...(enrollmentSummary ? { enrollmentSummary } : {}),
+        });
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 10. Create follow-up strategy
+  server.registerTool(
+    "create_strategy",
+    {
+      title: "Create Follow-Up Strategy",
+      description:
+        "Create a multi-step follow-up email strategy (e.g. immediate, 2 days, 1 week, 1 month). Can attach to a category so existing and newly added contacts automatically receive distinct follow-ups (powered by Groq/Grok LLM if configured, or templates) and stop if they reply.",
+      inputSchema: {
+        name: z.string().min(1).describe("Strategy name, e.g. 'HR Outreach Sequence'."),
+        description: z.string().optional(),
+        group: z
+          .string()
+          .optional()
+          .describe("Optional category/group name or ID to attach this strategy to."),
+        useAi: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Use Groq/Grok LLM (if configured) to write unique follow-ups per step."),
+        aiContext: z
+          .string()
+          .optional()
+          .describe("Overall goal, product pitch, or instructions for the LLM."),
+        stopOnReply: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Automatically stop sending follow-ups when a recipient replies (default true)."),
+        enrollExisting: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Enroll existing members of 'group' right away (default true)."),
+        steps: z
+          .array(
+            z.object({
+              delay: z
+                .union([z.string(), z.number()])
+                .describe("When to send: e.g. 'immediate', '2d', '1w', '1 month', '48h'."),
+              subjectTemplate: z
+                .string()
+                .optional()
+                .describe("Optional subject template (supports {{name}}, {{firstName}}, {{category}})."),
+              bodyTemplate: z
+                .string()
+                .optional()
+                .describe("Optional plain-text body template (fallback if AI is unavailable)."),
+              aiPrompt: z
+                .string()
+                .optional()
+                .describe("Goal/angle for this step so each follow-up reads differently."),
+            })
+          )
+          .min(1)
+          .describe("Ordered list of follow-up steps."),
+      },
+      annotations: {
+        readOnlyHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) => {
+      try {
+        const result = await strategyRunner.createStrategy(args);
+        return ok(result);
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 11. List strategies
+  server.registerTool(
+    "list_strategies",
+    {
+      title: "List Follow-Up Strategies",
+      description: "List all saved follow-up email strategies and their steps.",
+      inputSchema: {},
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async () => {
+      try {
+        const strategies = await store.listStrategies();
+        return ok({
+          llmConfigured: Boolean(config.llm?.apiKey),
+          llmProvider: config.llm?.provider ?? null,
+          count: strategies.length,
+          strategies,
+        });
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 12. Attach/enroll group in a strategy
+  server.registerTool(
+    "enroll_group_in_strategy",
+    {
+      title: "Enroll Category in Strategy",
+      description:
+        "Attach an existing follow-up strategy to a category/group and enroll its members (future contacts added to the group will also auto-enroll).",
+      inputSchema: {
+        strategy: z.string().min(1).describe("Strategy ID or name."),
+        group: z.string().min(1).describe("Category/group ID or name."),
+        enrollExisting: z.boolean().optional().default(true),
+      },
+      annotations: {
+        readOnlyHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) => {
+      try {
+        const result = await strategyRunner.attachStrategyToGroup(args);
+        return ok(result);
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 13. List enrollments
+  server.registerTool(
+    "list_enrollments",
+    {
+      title: "List Strategy Enrollments",
+      description:
+        "View per-contact follow-up progress, next scheduled follow-up time, and sent history.",
+      inputSchema: {
+        status: z
+          .enum(["all", "active", "replied", "completed", "paused", "stopped"])
+          .optional()
+          .default("all"),
+        groupId: z.string().optional(),
+        strategyId: z.string().optional(),
+        email: z.string().optional(),
+      },
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async ({ status, groupId, strategyId, email }) => {
+      try {
+        const enrollments = await store.listEnrollments({
+          ...(status !== "all" ? { status } : {}),
+          ...(groupId ? { groupId } : {}),
+          ...(strategyId ? { strategyId } : {}),
+          ...(email ? { email } : {}),
+        });
+        return ok({ count: enrollments.length, enrollments });
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 14. Update enrollment (pause / resume / stop)
+  server.registerTool(
+    "update_enrollment",
+    {
+      title: "Update Contact Follow-Up Status",
+      description: "Pause, resume, or stop a specific contact's follow-up enrollment.",
+      inputSchema: {
+        id: z.string().min(1).describe("Enrollment ID (e.g. 'enr_1234abcd')."),
+        status: z.enum(["active", "paused", "stopped"]),
+      },
+      annotations: {
+        readOnlyHint: false,
+      },
+    },
+    async ({ id, status }) => {
+      try {
+        const updated = await store.updateEnrollment(id, { status });
+        return ok(updated);
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 15. Mark replied / do-not-email
+  server.registerTool(
+    "mark_replied",
+    {
+      title: "Mark Recipient Replied",
+      description:
+        "Mark one or more email addresses as having replied (or opted out). Immediately stops all active follow-ups for them and skips them in future sends.",
+      inputSchema: {
+        emails: z
+          .union([z.string().email(), z.array(z.string().email())])
+          .describe("Email address(es) that replied."),
+        replied: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Set true to mark replied/suppress, false to clear suppression."),
+        snippet: z.string().optional().describe("Optional note or reply snippet."),
+      },
+      annotations: {
+        readOnlyHint: false,
+      },
+    },
+    async ({ emails, replied, snippet }) => {
+      try {
+        const list = Array.isArray(emails) ? emails : [emails];
+        const results = [];
+        for (const email of list) {
+          results.push(
+            await store.markContactReplied(email, {
+              replied,
+              snippet,
+              source: "mcp",
+            })
+          );
+        }
+        return ok({ updated: results.length, results });
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 16. Check replies right now
+  server.registerTool(
+    "check_replies",
+    {
+      title: "Check Replies Now",
+      description:
+        "Check for replies from active enrolled contacts (using MAIL_REPLY_CHECK_URL / Google Apps Script) and automatically stop their follow-ups.",
+      inputSchema: {},
+      annotations: {
+        readOnlyHint: false,
+        openWorldHint: true,
+      },
+    },
+    async () => {
+      try {
+        const result = await strategyRunner.checkRepliesForActiveEnrollments({ force: true });
+        return ok(result);
+      } catch (err) {
+        return fail(err);
+      }
+    }
+  );
+
+  // 17. Schedule recurring/one-off email (existing cron scheduler)
   server.registerTool(
     "schedule_email",
     {
       title: "Schedule Email",
       description:
-        "Schedule an email to be sent once, daily, weekly, monthly, or on a custom cron expression to individual email(s) and/or saved group(s).",
+        "Schedule an email to be sent once, daily, weekly, monthly, or on a custom cron expression to individual email(s) and/or saved category group(s).",
       inputSchema: {
         name: z.string().optional().describe("Friendly name for this schedule."),
         to: z
@@ -342,7 +816,7 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 8. List schedules
+  // 18. List schedules
   server.registerTool(
     "list_schedules",
     {
@@ -371,7 +845,7 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 9. Update schedule
+  // 19. Update schedule
   server.registerTool(
     "update_schedule",
     {
@@ -418,7 +892,7 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 10. Delete schedule
+  // 20. Delete schedule
   server.registerTool(
     "delete_schedule",
     {
@@ -445,7 +919,7 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 11. Trigger schedule immediately
+  // 21. Trigger schedule immediately
   server.registerTool(
     "trigger_schedule_now",
     {
@@ -470,7 +944,7 @@ export function createMcpServer({ config, store, mailer, scheduler }) {
     }
   );
 
-  // 12. Get email logs
+  // 22. Get email logs
   server.registerTool(
     "get_email_logs",
     {
