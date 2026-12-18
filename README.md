@@ -117,6 +117,16 @@ Collections created automatically (with default prefix `mailing_`):
 3. Set in Render:
    - If using **Brevo** to send and Apps Script only to check Gmail replies: set `MAIL_REPLY_CHECK_URL=https://script.google.com/macros/s/.../exec` and `MAIL_WEBHOOK_SECRET=change-me-secret`.
    - If using Apps Script to both send and check replies: set `MAIL_WEBHOOK_URL` instead.
+   - To automatically use Gmail when Brevo fails, set:
+     ```env
+     MAIL_PROVIDER=brevo
+     MAIL_FALLBACK_PROVIDER=webhook
+     BREVO_API_KEY=...
+     MAIL_WEBHOOK_URL=https://script.google.com/macros/s/.../exec
+     MAIL_WEBHOOK_SECRET=change-me-secret
+     MAIL_FROM="Your Name <yourgmail@gmail.com>"
+     ```
+     The server retries a failed Brevo delivery through the Gmail webhook and records the provider that actually sent it.
 
 ### Groq / xAI Grok LLM (For Unique Follow-up Emails)
 - Set `GROQ_API_KEY=gsk_...` (default model `llama-3.3-70b-versatile`) or `XAI_API_KEY=xai-...` (default model `grok-3-mini`).

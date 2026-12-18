@@ -41,6 +41,13 @@ export function loadConfig(overrides = {}) {
   )
     .trim()
     .toLowerCase();
+  const mailFallbackProvider = String(
+    overrides.mailFallbackProvider ??
+      process.env.MAIL_FALLBACK_PROVIDER ??
+      ""
+  )
+    .trim()
+    .toLowerCase();
 
   const groqApiKey = overrides.groqApiKey ?? process.env.GROQ_API_KEY ?? "";
   const xaiApiKey = overrides.xaiApiKey ?? process.env.XAI_API_KEY ?? "";
@@ -142,6 +149,7 @@ export function loadConfig(overrides = {}) {
     },
     mail: {
       provider: mailProvider,
+      fallbackProvider: mailFallbackProvider,
       from:
         overrides.mailFrom ??
         process.env.MAIL_FROM ??

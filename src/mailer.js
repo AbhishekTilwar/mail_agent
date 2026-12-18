@@ -51,6 +51,18 @@ export class Mailer {
     return null;
   }
 
+  getFallbackProvider() {
+    const fallback = this.config.mail?.fallbackProvider;
+    const primary = this.getProvider();
+    if (!fallback || fallback === "auto" || fallback === primary) return null;
+    if (!["brevo", "resend", "webhook", "smtp"].includes(fallback)) {
+      throw new Error(
+        `Invalid MAIL_FALLBACK_PROVIDER "${fallback}". Use brevo, resend, webhook, or smtp.`
+      );
+    }
+    return fallback;
+  }
+
   isConfigured() {
     const provider = this.getProvider();
     if (!provider) return false;
@@ -169,6 +181,7 @@ export class Mailer {
       if (!isValidEmail(sender.email)) {
         throw new Error("MAIL_FROM or SMTP_FROM must contain a valid sender email for Brevo.");
       }
+
       const payload = {
         sender,
         to: toList.map(toBrevoRecipient),
@@ -279,6 +292,36 @@ export class Mailer {
       accepted: info.accepted,
       rejected: info.rejected,
     };
+  }
+
+  async _dispatchWithFallback(dispatchArgs) {
+    try {
+      return {
+        info: await this._dispatch(dispatchArgs),
+        provider: dispatchArgs.provider,
+        fallbackUsed: false,
+      };
+    } catch (primaryError) {
+      const fallbackProvider = this.getFallbackProvider();
+      if (!fallbackProvider) throw primaryError;
+
+      try {
+        return {
+          info: await this._dispatch({
+            ...dispatchArgs,
+            provider: fallbackProvider,
+          }),
+          provider: fallbackProvider,
+          fallbackUsed: true,
+          primaryError,
+        };
+      } catch (fallbackError) {
+        throw new Error(
+          `${dispatchArgs.provider} send failed: ${primaryError.message}; ` +
+          `${fallbackProvider} fallback failed: ${fallbackError.message}`
+        );
+      }
+    }
   }
 
   async resolveRecipients({ to, groupIds, groupNames } = {}) {
@@ -398,10 +441,12 @@ export class Mailer {
     const bccList = normalizeToArray(bcc).filter(Boolean);
 
     const results = [];
+    const usedProviders = new Set();
+    let fallbackUsed = false;
     try {
       if (sendMode === "individual") {
         for (const recipient of recipients) {
-          const info = await this._dispatch({
+          const dispatched = await this._dispatchWithFallback({
             provider,
             from,
             toList: [recipient],
@@ -412,11 +457,17 @@ export class Mailer {
             text,
             html,
           });
-          results.push({ to: recipient.email, ...info });
+          usedProviders.add(dispatched.provider);
+          fallbackUsed ||= dispatched.fallbackUsed;
+          results.push({
+            to: recipient.email,
+            provider: dispatched.provider,
+            ...dispatched.info,
+          });
         }
       } else if (sendMode === "bcc") {
         const sender = parseAddress(from || recipients[0].email);
-        const info = await this._dispatch({
+        const dispatched = await this._dispatchWithFallback({
           provider,
           from,
           toList: [sender],
@@ -427,9 +478,15 @@ export class Mailer {
           text,
           html,
         });
-        results.push({ bcc: recipients.map((r) => r.email), ...info });
+        usedProviders.add(dispatched.provider);
+        fallbackUsed ||= dispatched.fallbackUsed;
+        results.push({
+          bcc: recipients.map((r) => r.email),
+          provider: dispatched.provider,
+          ...dispatched.info,
+        });
       } else {
-        const info = await this._dispatch({
+        const dispatched = await this._dispatchWithFallback({
           provider,
           from,
           toList: recipients,
@@ -440,7 +497,13 @@ export class Mailer {
           text,
           html,
         });
-        results.push({ to: recipients.map((r) => r.email), ...info });
+        usedProviders.add(dispatched.provider);
+        fallbackUsed ||= dispatched.fallbackUsed;
+        results.push({
+          to: recipients.map((r) => r.email),
+          provider: dispatched.provider,
+          ...dispatched.info,
+        });
       }
 
       if (typeof this.store.recordContactSent === "function") {
@@ -452,7 +515,9 @@ export class Mailer {
       await this.store.appendLog({
         scheduleId,
         enrollmentId,
-        provider,
+        provider: usedProviders.size === 1 ? [...usedProviders][0] : "mixed",
+        providers: [...usedProviders],
+        fallbackUsed,
         to: recipients.map((r) => r.email),
         groups: resolvedGroups.map((g) => g.name),
         subject,
@@ -463,7 +528,9 @@ export class Mailer {
 
       return {
         status: "sent",
-        provider,
+        provider: usedProviders.size === 1 ? [...usedProviders][0] : "mixed",
+        providers: [...usedProviders],
+        fallbackUsed,
         recipientCount: recipients.length,
         recipients: recipients.map((r) => r.email),
         ...(skippedReplied.length ? { skippedReplied } : {}),

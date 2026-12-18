@@ -257,6 +257,52 @@ test("Mailer supports Brevo, Resend, and Webhook HTTPS providers", async () => {
   assert.equal(requests.at(-1).body.secret, "sec123");
 });
 
+test("Mailer falls back from Brevo to Google Apps Script Gmail webhook", async () => {
+  const mockDb = createMockFirestore();
+  const store = new FirestoreStore({ collectionPrefix: "fallback_" }, mockDb);
+  await store.init();
+
+  const requests = [];
+  const fakeFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, body });
+    if (url.includes("/v3/smtp/email")) {
+      return new Response(JSON.stringify({ message: "Brevo unavailable" }), { status: 503 });
+    }
+    return new Response(JSON.stringify({ ok: true, messageId: "gmail-1" }), { status: 200 });
+  };
+
+  const mailer = new Mailer(
+    loadConfig({
+      brevoApiKey: "xkeysib-test",
+      mailFallbackProvider: "webhook",
+      mailWebhookUrl: "https://script.google.com/macros/s/demo/exec",
+      mailWebhookSecret: "sec123",
+      mailFrom: "Mail Agent <sender@gmail.com>",
+    }),
+    store,
+    null,
+    fakeFetch
+  );
+
+  const sent = await mailer.sendEmail({
+    to: "user@example.com",
+    subject: "Fallback Hello",
+    text: "Hi via Gmail",
+  });
+
+  assert.equal(sent.provider, "webhook");
+  assert.equal(sent.fallbackUsed, true);
+  assert.equal(sent.results[0].provider, "webhook");
+  assert.equal(sent.results[0].messageId, "gmail-1");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.secret, "sec123");
+
+  const logs = await store.listLogs(1);
+  assert.equal(logs[0].provider, "webhook");
+  assert.equal(logs[0].fallbackUsed, true);
+});
+
 test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mailing-mcp-test-"));
   const mockTransport = createMockTransport();
