@@ -1,6 +1,8 @@
 import nodemailer from "nodemailer";
 import { isValidEmail, normalizeEmail, sanitizeEmailInput } from "./store.js";
 
+const MAIL_BATCH_SIZE = 5;
+
 function formatRecipient(r) {
   return r.name ? `"${r.name.replace(/"/g, '\\"')}" <${r.email}>` : r.email;
 }
@@ -8,6 +10,14 @@ function formatRecipient(r) {
 function normalizeToArray(value) {
   if (!value) return [];
   return Array.isArray(value) ? value : [value];
+}
+
+function chunkRecipients(recipients) {
+  const chunks = [];
+  for (let i = 0; i < recipients.length; i += MAIL_BATCH_SIZE) {
+    chunks.push(recipients.slice(i, i + MAIL_BATCH_SIZE));
+  }
+  return chunks;
 }
 
 export function parseAddress(raw) {
@@ -27,11 +37,21 @@ function toBrevoRecipient(item) {
 }
 
 export class Mailer {
-  constructor(config, store, transportOverride = null, fetchOverride = null) {
+  constructor(
+    config,
+    store,
+    transportOverride = null,
+    fetchOverride = null,
+    sleepOverride = null
+  ) {
     this.config = config;
     this.store = store;
     this._transporter = transportOverride;
     this._fetch = fetchOverride ?? globalThis.fetch;
+    this._sleep =
+      sleepOverride ??
+      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this._batchDelayMs = config.mail?.batchDelayMs ?? 120_000;
   }
 
   getFromAddress() {
@@ -321,6 +341,13 @@ export class Mailer {
           `${fallbackProvider} fallback failed: ${fallbackError.message}`
         );
       }
+
+    }
+  }
+
+  async _waitBetweenBatches(batchIndex, batchCount) {
+    if (batchIndex < batchCount - 1 && this._batchDelayMs > 0) {
+      await this._sleep(this._batchDelayMs);
     }
   }
 
@@ -445,11 +472,63 @@ export class Mailer {
     let fallbackUsed = false;
     try {
       if (sendMode === "individual") {
-        for (const recipient of recipients) {
+        const recipientChunks = chunkRecipients(recipients);
+        for (let chunkIndex = 0; chunkIndex < recipientChunks.length; chunkIndex++) {
+          for (const recipient of recipientChunks[chunkIndex]) {
+            const dispatched = await this._dispatchWithFallback({
+              provider,
+              from,
+              toList: [recipient],
+              ccList,
+              bccList,
+              replyTo,
+              subject,
+              text,
+              html,
+            });
+            usedProviders.add(dispatched.provider);
+            fallbackUsed ||= dispatched.fallbackUsed;
+            results.push({
+              to: recipient.email,
+              provider: dispatched.provider,
+              ...dispatched.info,
+            });
+          }
+          await this._waitBetweenBatches(chunkIndex, recipientChunks.length);
+        }
+      } else if (sendMode === "bcc") {
+        const sender = parseAddress(from || recipients[0].email);
+        const recipientChunks = chunkRecipients(recipients);
+        for (let chunkIndex = 0; chunkIndex < recipientChunks.length; chunkIndex++) {
+          const recipientChunk = recipientChunks[chunkIndex];
           const dispatched = await this._dispatchWithFallback({
             provider,
             from,
-            toList: [recipient],
+            toList: [sender],
+            ccList,
+            bccList: [...recipientChunk, ...bccList],
+            replyTo,
+            subject,
+            text,
+            html,
+          });
+          usedProviders.add(dispatched.provider);
+          fallbackUsed ||= dispatched.fallbackUsed;
+          results.push({
+            bcc: recipientChunk.map((r) => r.email),
+            provider: dispatched.provider,
+            ...dispatched.info,
+          });
+          await this._waitBetweenBatches(chunkIndex, recipientChunks.length);
+        }
+      } else {
+        const recipientChunks = chunkRecipients(recipients);
+        for (let chunkIndex = 0; chunkIndex < recipientChunks.length; chunkIndex++) {
+          const recipientChunk = recipientChunks[chunkIndex];
+          const dispatched = await this._dispatchWithFallback({
+            provider,
+            from,
+            toList: recipientChunk,
             ccList,
             bccList,
             replyTo,
@@ -460,50 +539,12 @@ export class Mailer {
           usedProviders.add(dispatched.provider);
           fallbackUsed ||= dispatched.fallbackUsed;
           results.push({
-            to: recipient.email,
+            to: recipientChunk.map((r) => r.email),
             provider: dispatched.provider,
             ...dispatched.info,
           });
+          await this._waitBetweenBatches(chunkIndex, recipientChunks.length);
         }
-      } else if (sendMode === "bcc") {
-        const sender = parseAddress(from || recipients[0].email);
-        const dispatched = await this._dispatchWithFallback({
-          provider,
-          from,
-          toList: [sender],
-          ccList,
-          bccList: [...recipients, ...bccList],
-          replyTo,
-          subject,
-          text,
-          html,
-        });
-        usedProviders.add(dispatched.provider);
-        fallbackUsed ||= dispatched.fallbackUsed;
-        results.push({
-          bcc: recipients.map((r) => r.email),
-          provider: dispatched.provider,
-          ...dispatched.info,
-        });
-      } else {
-        const dispatched = await this._dispatchWithFallback({
-          provider,
-          from,
-          toList: recipients,
-          ccList,
-          bccList,
-          replyTo,
-          subject,
-          text,
-          html,
-        });
-        usedProviders.add(dispatched.provider);
-        fallbackUsed ||= dispatched.fallbackUsed;
-        results.push({
-          to: recipients.map((r) => r.email),
-          provider: dispatched.provider,
-          ...dispatched.info,
-        });
       }
 
       if (typeof this.store.recordContactSent === "function") {

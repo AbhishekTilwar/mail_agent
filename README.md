@@ -128,6 +128,8 @@ Collections created automatically (with default prefix `mailing_`):
      ```
      The server retries a failed Brevo delivery through the Gmail webhook and records the provider that actually sent it.
 
+   - Sends to more than five recipients are automatically split into batches of five. The server waits two minutes between batches (`MAIL_BATCH_DELAY_MINUTES=2`).
+
 ### Groq / xAI Grok LLM (For Unique Follow-up Emails)
 - Set `GROQ_API_KEY=gsk_...` (default model `llama-3.3-70b-versatile`) or `XAI_API_KEY=xai-...` (default model `grok-3-mini`).
 - Every step in a strategy receives the previous emails sent to that recipient so the LLM writes a fresh angle instead of repeating itself.

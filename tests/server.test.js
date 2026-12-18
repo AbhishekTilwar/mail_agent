@@ -303,6 +303,46 @@ test("Mailer falls back from Brevo to Google Apps Script Gmail webhook", async (
   assert.equal(logs[0].fallbackUsed, true);
 });
 
+test("Mailer sends more than five recipients in batches with a delay", async () => {
+  const mockDb = createMockFirestore();
+  const store = new FirestoreStore({ collectionPrefix: "batch_" }, mockDb);
+  await store.init();
+
+  const requests = [];
+  const delays = [];
+  const fakeFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, body });
+    return new Response(JSON.stringify({ messageId: `batch-${requests.length}` }), {
+      status: 201,
+    });
+  };
+
+  const mailer = new Mailer(
+    loadConfig({
+      brevoApiKey: "xkeysib-test",
+      mailFrom: "Mail Agent <sender@example.com>",
+    }),
+    store,
+    null,
+    fakeFetch,
+    async (ms) => delays.push(ms)
+  );
+
+  const sent = await mailer.sendEmail({
+    to: Array.from({ length: 6 }, (_, index) => `user${index + 1}@example.com`),
+    subject: "Batch Hello",
+    text: "Hi",
+  });
+
+  assert.equal(sent.recipientCount, 6);
+  assert.equal(sent.results.length, 2);
+  assert.equal(sent.results[0].to.length, 5);
+  assert.equal(sent.results[1].to.length, 1);
+  assert.deepEqual(delays, [120_000]);
+  assert.equal(requests.length, 2);
+});
+
 test("MCP Server over Streamable HTTP with OAuth 2.1 PKCE and mocked Nodemailer", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mailing-mcp-test-"));
   const mockTransport = createMockTransport();

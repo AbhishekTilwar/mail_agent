@@ -90,6 +90,14 @@ export function loadConfig(overrides = {}) {
     overrides.replyCheckMinutes ?? process.env.REPLY_CHECK_MINUTES,
     5
   );
+  const batchDelayMinutes = Math.max(
+    0,
+    parseIntOr(
+      overrides.mailBatchDelayMinutes ??
+        process.env.MAIL_BATCH_DELAY_MINUTES,
+      2
+    )
+  );
 
   const oauthPassword = overrides.oauthPassword ?? process.env.OAUTH_PASSWORD ?? "";
   const mcpApiKey = overrides.mcpApiKey ?? process.env.MCP_API_KEY ?? "";
@@ -150,6 +158,7 @@ export function loadConfig(overrides = {}) {
     mail: {
       provider: mailProvider,
       fallbackProvider: mailFallbackProvider,
+      batchDelayMs: batchDelayMinutes * 60_000,
       from:
         overrides.mailFrom ??
         process.env.MAIL_FROM ??
