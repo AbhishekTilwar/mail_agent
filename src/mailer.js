@@ -380,6 +380,7 @@ export class Mailer {
 
     const groupRefs = [...normalizeToArray(groupIds), ...normalizeToArray(groupNames)];
     const resolvedGroups = [];
+    const skippedNoEmail = [];
     for (const ref of groupRefs) {
       const group = await this.store.findGroup(ref);
       if (!group) {
@@ -387,16 +388,29 @@ export class Mailer {
       }
       resolvedGroups.push({ id: group.id, name: group.name, count: group.recipients.length });
       for (const member of group.recipients) {
+        const rawEmail = typeof member === "string" ? member : member?.email ?? "";
+        if (!sanitizeEmailInput(rawEmail)) {
+          skippedNoEmail.push({
+            ...(member?.name ? { name: member.name } : {}),
+            ...(member?.company ? { company: member.company } : {}),
+            ...(member?.linkedinUrl ? { linkedinUrl: member.linkedinUrl } : {}),
+            ...(member?.phone ? { phone: member.phone } : {}),
+            ...(member?.otherContact ? { otherContact: member.otherContact } : {}),
+          });
+          continue;
+        }
         addOne(member);
       }
     }
 
     const recipients = Array.from(collected.values());
     if (recipients.length === 0) {
-      throw new Error("At least one valid recipient (via 'to' or 'groupIds'/'groupNames') is required.");
+      throw new Error(
+        "At least one valid recipient with an email address (via 'to' or 'groupIds'/'groupNames') is required."
+      );
     }
 
-    return { recipients, resolvedGroups };
+    return { recipients, resolvedGroups, skippedNoEmail };
   }
 
   async sendEmail({
@@ -433,11 +447,12 @@ export class Mailer {
       throw new Error("MAIL_FROM or SMTP_FROM (or SMTP_USER) must be configured to send emails.");
     }
 
-    const { recipients: resolvedRecipients, resolvedGroups } = await this.resolveRecipients({
-      to,
-      groupIds,
-      groupNames,
-    });
+    const { recipients: resolvedRecipients, resolvedGroups, skippedNoEmail } =
+      await this.resolveRecipients({
+        to,
+        groupIds,
+        groupNames,
+      });
 
     const skippedReplied = [];
     const recipients = [];
@@ -575,6 +590,7 @@ export class Mailer {
         recipientCount: recipients.length,
         recipients: recipients.map((r) => r.email),
         ...(skippedReplied.length ? { skippedReplied } : {}),
+        ...(skippedNoEmail.length ? { skippedNoEmail } : {}),
         groups: resolvedGroups,
         sendMode,
         results,

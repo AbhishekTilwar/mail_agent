@@ -1,0 +1,3 @@
+in agent also allow adding linkedin url or something other data for HRs maybe some HR emails we could not find 
+so if we are keeping data we can connect them later via linkedin or other contact
+

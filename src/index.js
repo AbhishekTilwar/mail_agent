@@ -9,6 +9,7 @@ import { EmailScheduler } from "./scheduler.js";
 import { EmailContentGenerator } from "./llm.js";
 import { StrategyRunner } from "./strategyRunner.js";
 import { createMcpServer } from "./mcpServer.js";
+import { JarvisService, registerJarvisRoutes } from "./jarvis.js";
 import {
   createMcpAuthMiddleware,
   getMcpPath,
@@ -65,6 +66,8 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
   const scheduler = dependencies.scheduler ?? new EmailScheduler(config, store, mailer);
   const strategyRunner =
     dependencies.strategyRunner ?? new StrategyRunner(config, store, mailer, generator);
+  // Jarvis assistant extension — same app/store/LLM/cron tick, no separate backend.
+  const jarvis = dependencies.jarvis ?? new JarvisService({ config, store, generator });
 
   await scheduler.init();
   if (dependencies.startBackground !== false) {
@@ -179,10 +182,12 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
     const strategyResult = await strategyRunner.processDueEnrollments({
       forceReplyCheck: true,
     });
+    const jarvisRemindersFired = await jarvis.tickReminders();
     return res.json({
       ok: true,
       triggeredSchedules,
       strategyResult,
+      jarvisRemindersFired: jarvisRemindersFired.length,
     });
   };
   app.post("/cron/tick", cronTickHandler);
@@ -226,6 +231,9 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
 
     return res.json({ ok: true, processed: updated.length, updated });
   });
+
+  // Jarvis assistant API (/api/assistant/chat, /api/tasks, /api/reminders, ...) + /jarvis aliases
+  registerJarvisRoutes(app, { config, jarvis });
 
   // Built-in OAuth 2.1 endpoints (when OAUTH_PASSWORD is set)
   registerAuthRoutes(app, config);
@@ -291,6 +299,7 @@ export async function createApp(configOverrides = {}, dependencies = {}) {
     scheduler,
     strategyRunner,
     generator,
+    jarvis,
     mcpPath,
     stopAll,
   };

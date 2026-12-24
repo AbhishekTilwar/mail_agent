@@ -13,6 +13,10 @@ function emptyState() {
     strategies: [],
     enrollments: [],
     legacyEmailList: [],
+    jarvisTasks: [],
+    jarvisReminders: [],
+    jarvisDevices: [],
+    jarvisActivity: [],
   };
 }
 
@@ -28,6 +32,42 @@ export function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email ?? "").trim());
 }
 
+export function normalizeLinkedinUrl(url) {
+  return String(url ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\/+$/, "");
+}
+
+export function contactDedupeKey(item) {
+  if (typeof item === "string") {
+    return `email:${normalizeEmail(sanitizeEmailInput(item))}`;
+  }
+  const email = sanitizeEmailInput(item?.email ?? "");
+  if (email) {
+    return `email:${normalizeEmail(email)}`;
+  }
+  const linkedinUrl = normalizeLinkedinUrl(item?.linkedinUrl ?? "");
+  if (linkedinUrl) {
+    return `linkedin:${linkedinUrl}`;
+  }
+  const phone = String(item?.phone ?? "").trim().toLowerCase();
+  if (phone) {
+    return `phone:${phone}`;
+  }
+  const otherContact = String(item?.otherContact ?? "").trim().toLowerCase();
+  if (otherContact) {
+    return `other:${otherContact}`;
+  }
+  const website = String(item?.website ?? "").trim().toLowerCase();
+  if (website) {
+    return `website:${website}`;
+  }
+  const name = String(item?.name ?? "").trim().toLowerCase();
+  const company = String(item?.company ?? "").trim().toLowerCase();
+  return `name:${name}|${company}`;
+}
+
 export function contactDocId(email) {
   return `cnt_${crypto.createHash("sha256").update(normalizeEmail(email)).digest("hex").slice(0, 16)}`;
 }
@@ -35,33 +75,54 @@ export function contactDocId(email) {
 export function dedupeRecipients(items = []) {
   const seen = new Map();
   for (const item of items) {
+    const isObj = typeof item === "object" && item !== null;
     const rawEmail = typeof item === "string" ? item : item?.email;
-    const name = typeof item === "object" && item?.name ? String(item.name).trim() : "";
-    const email = sanitizeEmailInput(rawEmail);
-    if (!isValidEmail(email)) {
+    const hasEmailInput = rawEmail !== undefined && rawEmail !== null && String(rawEmail).trim() !== "";
+    const email = hasEmailInput ? sanitizeEmailInput(rawEmail) : "";
+    if (hasEmailInput && !isValidEmail(email)) {
       throw new Error(`Invalid email address: "${rawEmail}"`);
     }
-    const key = normalizeEmail(email);
+
+    const name = isObj && item.name ? String(item.name).trim() : "";
+    const company = isObj && item.company ? String(item.company).trim() : "";
+    const role = isObj && item.role ? String(item.role).trim() : "";
+    const linkedinUrl = isObj && item.linkedinUrl ? String(item.linkedinUrl).trim() : "";
+    const phone = isObj && item.phone ? String(item.phone).trim() : "";
+    const website = isObj && item.website ? String(item.website).trim() : "";
+    const otherContact = isObj && item.otherContact ? String(item.otherContact).trim() : "";
+    const notes = isObj && item.notes ? String(item.notes).trim() : "";
+    const tags = isObj && Array.isArray(item.tags) ? item.tags : undefined;
+
+    if (!email && !linkedinUrl && !phone && !website && !otherContact && !name) {
+      throw new Error(
+        "Each contact must include at least an email, linkedinUrl, phone, website, otherContact, or name."
+      );
+    }
+
+    const normalizedRecord = {
+      ...(email ? { email } : {}),
+      ...(name ? { name } : {}),
+      ...(company ? { company } : {}),
+      ...(role ? { role } : {}),
+      ...(linkedinUrl ? { linkedinUrl } : {}),
+      ...(phone ? { phone } : {}),
+      ...(website ? { website } : {}),
+      ...(otherContact ? { otherContact } : {}),
+      ...(notes ? { notes } : {}),
+      ...(tags ? { tags } : {}),
+    };
+
+    const key = contactDedupeKey(normalizedRecord);
     const existing = seen.get(key);
-    const extra =
-      typeof item === "object" && item
-        ? {
-            ...(item.company ? { company: String(item.company).trim() } : {}),
-            ...(item.notes ? { notes: String(item.notes).trim() } : {}),
-            ...(Array.isArray(item.tags) ? { tags: item.tags } : {}),
-          }
-        : {};
     if (!existing) {
       seen.set(key, {
-        email,
-        ...(name ? { name } : {}),
-        ...extra,
-        addedAt: typeof item === "object" && item?.addedAt ? item.addedAt : new Date().toISOString(),
+        ...normalizedRecord,
+        addedAt: isObj && item.addedAt ? item.addedAt : new Date().toISOString(),
       });
     } else {
       seen.set(key, {
         ...existing,
-        ...extra,
+        ...normalizedRecord,
         ...(name && !existing.name ? { name } : {}),
       });
     }
@@ -69,7 +130,11 @@ export function dedupeRecipients(items = []) {
   return Array.from(seen.values());
 }
 
-export function mergeGroupUpdate(group, { name, description, addRecipients, removeEmails, replaceRecipients, defaultStrategyId }, conflictChecker) {
+export function mergeGroupUpdate(
+  group,
+  { name, description, addRecipients, removeEmails, removeLinkedinUrls, replaceRecipients, defaultStrategyId },
+  conflictChecker
+) {
   const next = { ...group };
 
   if (name !== undefined) {
@@ -88,7 +153,7 @@ export function mergeGroupUpdate(group, { name, description, addRecipients, remo
     next.defaultStrategyId = defaultStrategyId || null;
   }
 
-  const prevEmails = new Set((group.recipients ?? []).map((r) => normalizeEmail(r.email)));
+  const prevKeys = new Set((group.recipients ?? []).map((r) => contactDedupeKey(r)));
   let nextRecipients = [...(group.recipients ?? [])];
 
   if (Array.isArray(replaceRecipients)) {
@@ -99,11 +164,19 @@ export function mergeGroupUpdate(group, { name, description, addRecipients, remo
     }
     if (Array.isArray(removeEmails) && removeEmails.length > 0) {
       const removeSet = new Set(removeEmails.map(normalizeEmail));
-      nextRecipients = nextRecipients.filter((r) => !removeSet.has(normalizeEmail(r.email)));
+      nextRecipients = nextRecipients.filter(
+        (r) => !r.email || !removeSet.has(normalizeEmail(r.email))
+      );
+    }
+    if (Array.isArray(removeLinkedinUrls) && removeLinkedinUrls.length > 0) {
+      const removeLinkedinSet = new Set(removeLinkedinUrls.map(normalizeLinkedinUrl));
+      nextRecipients = nextRecipients.filter(
+        (r) => !r.linkedinUrl || !removeLinkedinSet.has(normalizeLinkedinUrl(r.linkedinUrl))
+      );
     }
   }
 
-  const addedRecipients = nextRecipients.filter((r) => !prevEmails.has(normalizeEmail(r.email)));
+  const addedRecipients = nextRecipients.filter((r) => !prevKeys.has(contactDedupeKey(r)));
   next.recipients = nextRecipients;
   next.updatedAt = new Date().toISOString();
 
@@ -132,6 +205,10 @@ export class JsonStore {
         strategies: Array.isArray(parsed.strategies) ? parsed.strategies : [],
         enrollments: Array.isArray(parsed.enrollments) ? parsed.enrollments : [],
         legacyEmailList: Array.isArray(parsed.legacyEmailList) ? parsed.legacyEmailList : [],
+        jarvisTasks: Array.isArray(parsed.jarvisTasks) ? parsed.jarvisTasks : [],
+        jarvisReminders: Array.isArray(parsed.jarvisReminders) ? parsed.jarvisReminders : [],
+        jarvisDevices: Array.isArray(parsed.jarvisDevices) ? parsed.jarvisDevices : [],
+        jarvisActivity: Array.isArray(parsed.jarvisActivity) ? parsed.jarvisActivity : [],
       };
     } catch (err) {
       if (err.code !== "ENOENT") {
@@ -180,7 +257,7 @@ export class JsonStore {
     );
 
     if (existing) {
-      const prevEmails = new Set(existing.recipients.map((r) => normalizeEmail(r.email)));
+      const prevKeys = new Set(existing.recipients.map((r) => contactDedupeKey(r)));
       existing.name = cleanName;
       existing.nameLower = cleanName.toLowerCase();
       existing.description = description ?? existing.description;
@@ -190,7 +267,7 @@ export class JsonStore {
       }
       existing.updatedAt = now;
       await this._persist();
-      const addedRecipients = deduped.filter((r) => !prevEmails.has(normalizeEmail(r.email)));
+      const addedRecipients = deduped.filter((r) => !prevKeys.has(contactDedupeKey(r)));
       return {
         group: { ...existing, recipients: [...existing.recipients] },
         created: false,
@@ -544,6 +621,73 @@ export class JsonStore {
     }
     await this._persist();
     return record;
+  }
+
+  // --- Jarvis assistant (tasks / reminders / devices / activity) ---
+
+  async listJarvisTasks() {
+    return this.state.jarvisTasks.map((t) => ({ ...t }));
+  }
+
+  async upsertJarvisTask(task) {
+    const idx = this.state.jarvisTasks.findIndex((t) => t.id === task.id);
+    if (idx === -1) this.state.jarvisTasks.unshift({ ...task });
+    else this.state.jarvisTasks[idx] = { ...task };
+    await this._persist();
+    return { ...task };
+  }
+
+  async deleteJarvisTask(id) {
+    const before = this.state.jarvisTasks.length;
+    this.state.jarvisTasks = this.state.jarvisTasks.filter((t) => t.id !== id);
+    if (this.state.jarvisTasks.length === before) return false;
+    await this._persist();
+    return true;
+  }
+
+  async listJarvisReminders() {
+    return this.state.jarvisReminders.map((r) => ({ ...r }));
+  }
+
+  async upsertJarvisReminder(reminder) {
+    const idx = this.state.jarvisReminders.findIndex((r) => r.id === reminder.id);
+    if (idx === -1) this.state.jarvisReminders.unshift({ ...reminder });
+    else this.state.jarvisReminders[idx] = { ...reminder };
+    await this._persist();
+    return { ...reminder };
+  }
+
+  async deleteJarvisReminder(id) {
+    const before = this.state.jarvisReminders.length;
+    this.state.jarvisReminders = this.state.jarvisReminders.filter((r) => r.id !== id);
+    if (this.state.jarvisReminders.length === before) return false;
+    await this._persist();
+    return true;
+  }
+
+  async listJarvisDevices() {
+    return this.state.jarvisDevices.map((d) => ({ ...d }));
+  }
+
+  async registerJarvisDevice(device) {
+    const idx = this.state.jarvisDevices.findIndex((d) => d.id === device.id);
+    if (idx === -1) this.state.jarvisDevices.push({ ...device });
+    else this.state.jarvisDevices[idx] = { ...device };
+    await this._persist();
+    return { ...device };
+  }
+
+  async appendJarvisActivity(entry) {
+    this.state.jarvisActivity.unshift({ ...entry });
+    if (this.state.jarvisActivity.length > 500) {
+      this.state.jarvisActivity.length = 500;
+    }
+    await this._persist();
+    return { ...entry };
+  }
+
+  async listJarvisActivity(limit = 100) {
+    return this.state.jarvisActivity.slice(0, Math.max(1, limit)).map((a) => ({ ...a }));
   }
 }
 

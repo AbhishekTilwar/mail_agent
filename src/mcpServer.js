@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { sanitizeEmailInput } from "./store.js";
+import { contactDedupeKey, sanitizeEmailInput } from "./store.js";
 
 const RecipientInput = z.union([
   z.string().email(),
@@ -8,9 +8,41 @@ const RecipientInput = z.union([
     email: z.string().email(),
     name: z.string().optional(),
     company: z.string().optional(),
+    role: z.string().optional(),
+    linkedinUrl: z.string().optional(),
+    phone: z.string().optional(),
+    website: z.string().optional(),
+    otherContact: z.string().optional(),
     notes: z.string().optional(),
     tags: z.array(z.string()).optional(),
   }),
+]);
+
+const GroupContactInput = z.union([
+  z.string().email(),
+  z
+    .object({
+      email: z.string().email().optional().describe("Email address (optional if saving LinkedIn/phone/other contact)."),
+      name: z.string().optional().describe("Contact's full name."),
+      company: z.string().optional().describe("Company or organization name."),
+      role: z.string().optional().describe("Job title or role (e.g. 'Technical Recruiter', 'HR Manager')."),
+      linkedinUrl: z.string().optional().describe("LinkedIn profile URL for outreach when email is unavailable or as backup."),
+      phone: z.string().optional().describe("Phone or WhatsApp number."),
+      website: z.string().optional().describe("Company or personal website URL."),
+      otherContact: z.string().optional().describe("Any other contact handle/link (e.g. X/Twitter, Telegram, portfolio)."),
+      notes: z.string().optional().describe("Free-form notes about this contact."),
+      tags: z.array(z.string()).optional().describe("Optional tags (e.g. ['hiring', 'no-email'])."),
+    })
+    .refine(
+      (c) =>
+        Boolean(
+          c.email || c.linkedinUrl || c.phone || c.website || c.otherContact || c.name
+        ),
+      {
+        message:
+          "Each contact must include at least one of: email, linkedinUrl, phone, website, otherContact, or name.",
+      }
+    ),
 ]);
 
 function ok(data) {
@@ -146,15 +178,15 @@ export function createMcpServer({ config, store, mailer, scheduler, strategyRunn
     {
       title: "Create Category / Group",
       description:
-        "Create (or replace if the same name exists) a category/group of email recipients (e.g. 'HR', 'Leads'). Optionally attach a follow-up strategy.",
+        "Create (or replace if the same name exists) a category/group of contacts (e.g. 'HR', 'Leads'). Contacts can include email, linkedinUrl, phone, role, company, website, otherContact, notes, and tags — email is optional so you can save LinkedIn-only HRs for later outreach. Optionally attach a follow-up strategy.",
       inputSchema: {
         name: z.string().min(1).describe("Category/group name, e.g. 'HR' or 'Leads'."),
         description: z.string().optional().describe("Optional description of this category."),
         recipients: z
-          .array(RecipientInput)
+          .array(GroupContactInput)
           .optional()
           .default([])
-          .describe("Optional initial list of recipients (can be empty to add contacts later)."),
+          .describe("Optional initial list of contacts (email is optional if linkedinUrl/phone/otherContact/name is provided)."),
         strategy: z
           .string()
           .optional()
@@ -199,13 +231,13 @@ export function createMcpServer({ config, store, mailer, scheduler, strategyRunn
     {
       title: "Add Contacts to Category",
       description:
-        "Add one or more people ({ email, name, company }) to a category/group (e.g. 'HR', 'Leads'). Creates the category if missing and automatically enrolls newly added contacts into the category's follow-up strategy.",
+        "Add one or more people ({ email, name, company, role, linkedinUrl, phone, website, otherContact, notes, tags }) to a category/group (e.g. 'HR', 'Leads'). Email is optional — contacts with only a LinkedIn URL or other contact info are saved in the group for later outreach and automatically skipped by email strategies. Creates the category if missing and auto-enrolls contacts with emails into the category's follow-up strategy.",
       inputSchema: {
         group: z.string().min(1).describe("Category/group ID or name (e.g. 'HR', 'Leads')."),
         contacts: z
-          .array(RecipientInput)
+          .array(GroupContactInput)
           .min(1)
-          .describe("Contacts to add (email string or { email, name, company, notes })."),
+          .describe("Contacts to add (email string or object with email/linkedinUrl/phone/otherContact/name/company/role/notes/tags)."),
         createIfMissing: z
           .boolean()
           .optional()
@@ -285,21 +317,25 @@ export function createMcpServer({ config, store, mailer, scheduler, strategyRunn
     {
       title: "Update Category / Group",
       description:
-        "Update a saved category/group: rename it, change description, add/remove/replace members, or attach a strategy. Newly added members auto-enroll in the group's strategy.",
+        "Update a saved category/group: rename it, change description, add/remove/replace members (with email, linkedinUrl, phone, or other contact info), or attach a strategy. Newly added members with emails auto-enroll in the group's strategy.",
       inputSchema: {
         group: z.string().min(1).describe("Group ID or group name to update."),
         name: z.string().optional().describe("New group name."),
         description: z.string().optional().describe("New group description."),
         addRecipients: z
-          .array(RecipientInput)
+          .array(GroupContactInput)
           .optional()
-          .describe("Recipients to add to the group."),
+          .describe("Contacts to add to the group (email optional if linkedinUrl/phone/otherContact/name provided)."),
         removeEmails: z
           .array(z.string().email())
           .optional()
           .describe("Email addresses to remove from the group."),
+        removeLinkedinUrls: z
+          .array(z.string())
+          .optional()
+          .describe("LinkedIn profile URLs to remove from the group."),
         replaceRecipients: z
-          .array(RecipientInput)
+          .array(GroupContactInput)
           .optional()
           .describe("Replace all existing members with this list."),
         defaultStrategyId: z
@@ -316,10 +352,10 @@ export function createMcpServer({ config, store, mailer, scheduler, strategyRunn
       try {
         const existing = await store.findGroup(group);
         if (!existing) return fail(new Error(`Group "${group}" not found.`));
-        const prevEmails = new Set((existing.recipients ?? []).map((r) => r.email.toLowerCase()));
+        const prevKeys = new Set((existing.recipients ?? []).map((r) => contactDedupeKey(r)));
         const updated = await store.updateGroup(group, updates);
         const added = (updated.recipients ?? []).filter(
-          (r) => !prevEmails.has(r.email.toLowerCase())
+          (r) => !prevKeys.has(contactDedupeKey(r))
         );
         let enrollmentSummary = null;
         if (strategyRunner && updated.defaultStrategyId && added.length > 0) {

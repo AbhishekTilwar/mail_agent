@@ -192,6 +192,7 @@ export function loadConfig(overrides = {}) {
       mcpPathSecret,
       tokenSecret,
       cronSecret: overrides.cronSecret ?? process.env.CRON_SECRET ?? "",
+      jarvisToken: overrides.jarvisToken ?? process.env.JARVIS_TOKEN ?? "",
     },
   };
 }

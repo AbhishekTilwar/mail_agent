@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import {
+  contactDedupeKey,
   contactDocId,
   dedupeRecipients,
   isValidEmail,
@@ -125,7 +126,7 @@ export class FirestoreStore {
     const existing = await this.findGroup(cleanName);
 
     if (existing) {
-      const prevEmails = new Set((existing.recipients ?? []).map((r) => normalizeEmail(r.email)));
+      const prevKeys = new Set((existing.recipients ?? []).map((r) => contactDedupeKey(r)));
       const updated = {
         ...existing,
         name: cleanName,
@@ -138,7 +139,7 @@ export class FirestoreStore {
         updatedAt: now,
       };
       await this._groupsCol().doc(existing.id).set(updated);
-      const addedRecipients = deduped.filter((r) => !prevEmails.has(normalizeEmail(r.email)));
+      const addedRecipients = deduped.filter((r) => !prevKeys.has(contactDedupeKey(r)));
       return { group: updated, created: false, addedRecipients };
     }
 
@@ -498,5 +499,63 @@ export class FirestoreStore {
     };
     await this._logsCol().doc(record.id).set(record);
     return record;
+  }
+
+  // --- Jarvis assistant (tasks / reminders / devices / activity) ---
+
+  _jarvisTasksCol() { return this.db.collection(`${this.prefix}jarvis_tasks`); }
+  _jarvisRemindersCol() { return this.db.collection(`${this.prefix}jarvis_reminders`); }
+  _jarvisDevicesCol() { return this.db.collection(`${this.prefix}jarvis_devices`); }
+  _jarvisActivityCol() { return this.db.collection(`${this.prefix}jarvis_activity`); }
+
+  async listJarvisTasks() {
+    const snap = await this._jarvisTasksCol().orderBy("createdAt", "desc").get();
+    return snap.docs.map((doc) => doc.data());
+  }
+
+  async upsertJarvisTask(task) {
+    await this._jarvisTasksCol().doc(task.id).set(task);
+    return { ...task };
+  }
+
+  async deleteJarvisTask(id) {
+    await this._jarvisTasksCol().doc(id).delete();
+    return true;
+  }
+
+  async listJarvisReminders() {
+    const snap = await this._jarvisRemindersCol().orderBy("createdAt", "desc").get();
+    return snap.docs.map((doc) => doc.data());
+  }
+
+  async upsertJarvisReminder(reminder) {
+    await this._jarvisRemindersCol().doc(reminder.id).set(reminder);
+    return { ...reminder };
+  }
+
+  async deleteJarvisReminder(id) {
+    await this._jarvisRemindersCol().doc(id).delete();
+    return true;
+  }
+
+  async listJarvisDevices() {
+    const snap = await this._jarvisDevicesCol().get();
+    return snap.docs.map((doc) => doc.data());
+  }
+
+  async registerJarvisDevice(device) {
+    await this._jarvisDevicesCol().doc(device.id).set(device);
+    return { ...device };
+  }
+
+  async appendJarvisActivity(entry) {
+    await this._jarvisActivityCol().doc(entry.id).set(entry);
+    return { ...entry };
+  }
+
+  async listJarvisActivity(limit = 100) {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const snap = await this._jarvisActivityCol().orderBy("at", "desc").limit(safeLimit).get();
+    return snap.docs.map((doc) => doc.data());
   }
 }

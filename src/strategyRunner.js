@@ -1,4 +1,4 @@
-import { normalizeEmail } from "./store.js";
+import { isValidEmail, normalizeEmail, sanitizeEmailInput } from "./store.js";
 
 export function parseDelayToMinutes(delay) {
   if (typeof delay === "number" && Number.isFinite(delay) && delay >= 0) {
@@ -185,13 +185,30 @@ export class StrategyRunner {
     const firstStep = strategy.steps[0];
     const enrolled = [];
     const skippedReplied = [];
+    const skippedNoEmail = [];
     const alreadyEnrolled = [];
     let hasImmediate = false;
 
     for (const contact of contacts) {
-      const email = typeof contact === "string" ? contact : contact.email;
-      const name = typeof contact === "object" ? contact.name ?? "" : "";
-      const company = typeof contact === "object" ? contact.company ?? "" : "";
+      const rawEmail = typeof contact === "string" ? contact : contact?.email ?? "";
+      const email = sanitizeEmailInput(rawEmail);
+      const name = typeof contact === "object" ? contact?.name ?? "" : "";
+      const company = typeof contact === "object" ? contact?.company ?? "" : "";
+
+      if (!email || !isValidEmail(email)) {
+        skippedNoEmail.push({
+          ...(name ? { name } : {}),
+          ...(company ? { company } : {}),
+          ...(typeof contact === "object" && contact?.linkedinUrl
+            ? { linkedinUrl: contact.linkedinUrl }
+            : {}),
+          ...(typeof contact === "object" && contact?.phone ? { phone: contact.phone } : {}),
+          ...(typeof contact === "object" && contact?.otherContact
+            ? { otherContact: contact.otherContact }
+            : {}),
+        });
+        continue;
+      }
 
       const contactRecord = await this.store.getContact(email);
       if (strategy.stopOnReply !== false && contactRecord && (contactRecord.replied || contactRecord.doNotEmail)) {
@@ -251,6 +268,7 @@ export class StrategyRunner {
       enrolledCount: enrolled.length,
       enrolled,
       skippedReplied,
+      ...(skippedNoEmail.length ? { skippedNoEmail } : {}),
       alreadyEnrolled,
       ...(immediateDispatch ? { immediateDispatch } : {}),
     };

@@ -184,3 +184,26 @@ Collections created automatically (with default prefix `mailing_`):
    - *"Create a group called `team` with alice@example.com and bob@example.com."*
    - *"Schedule a daily email at 09:00 Asia/Kolkata to the `team` group reminding everyone to post standup."*
    - *"List my scheduled emails."*
+
+---
+
+## 6. Jarvis assistant API (Android app backend — same server, no separate backend)
+
+The Jarvis Android app (`../android`) talks to **this** server. The extension lives in
+`src/jarvis.js`, reuses this app's store (JSON `./data/store.json` keys `jarvis*`, or
+Firestore collections `mailing_jarvis_*`), its LLM config (`GROQ_API_KEY` -> `XAI_API_KEY`
+-> OpenAI-compatible), and fires reminders from the existing `/cron/tick`.
+
+| Endpoint (also under `/jarvis/*`) | Purpose |
+| --- | --- |
+| `POST /api/assistant/chat` | Assistant chat: deterministic commands run instantly with no AI call; open-ended chat uses the configured LLM with a validated tool registry |
+| `GET /api/assistant/history` · `GET /api/agent/activity` | Audit log of executed actions |
+| `GET/POST /api/tasks`, `PATCH/DELETE /api/tasks/:id` | Task CRUD |
+| `GET/POST /api/reminders`, `PATCH/DELETE /api/reminders/:id` | Reminder CRUD (due ones fire on `/cron/tick`) |
+| `GET /api/emails/categories` · `GET /api/emails` | Delivery-log emails grouped by category (Recruiters/Finance/Important/Work/Personal/Promotions/Other) |
+| `POST /api/device/register` · `POST /api/device/notifications` | Android device registration + pending push queue |
+| `GET /api/health` | Jarvis health (LLM provider/model, auth on/off) |
+
+Auth: set `JARVIS_TOKEN` and the app sends `Authorization: Bearer <token>` (falls back to
+`MCP_API_KEY`); unset = open for local dev. The Android app works fully offline too —
+the server adds sync, LLM chat, and email-log categories when reachable.

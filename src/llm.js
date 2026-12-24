@@ -46,6 +46,25 @@ export class EmailContentGenerator {
     return Boolean(this.config.llm?.apiKey);
   }
 
+  /** Generic chat completion (used by the Jarvis assistant router). Returns content text. */
+  async chat(messages, { temperature = 0.4 } = {}) {
+    if (!this.isConfigured()) throw new Error("LLM not configured (set GROQ_API_KEY or XAI_API_KEY).");
+    const res = await this._fetch(`${this.config.llm.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.config.llm.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: this.config.llm.model, temperature, messages }),
+      signal: AbortSignal.timeout(30000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error?.message || `LLM HTTP ${res.status}`);
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) throw new Error("LLM returned no content.");
+    return String(content);
+  }
+
   async generateStepEmail({
     recipient,
     categoryName = "",

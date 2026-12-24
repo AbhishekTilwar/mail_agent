@@ -731,3 +731,100 @@ test("Categories, legacy emailList import, Groq follow-up strategy, auto-enroll,
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Groups support LinkedIn/other-contact HR entries without email and skip them safely in mailer & strategy", async () => {
+  const mockDb = createMockFirestore();
+  const store = new FirestoreStore({ collectionPrefix: "test_" }, mockDb);
+  await store.init();
+
+  const { group, addedRecipients } = await store.upsertGroup({
+    name: "HR",
+    recipients: [
+      {
+        email: "hr1@acme.com",
+        name: "Priya Sharma",
+        company: "Acme",
+        role: "Senior Recruiter",
+        linkedinUrl: "https://www.linkedin.com/in/priya-sharma/",
+      },
+      {
+        name: "Rohan Verma",
+        company: "BetaCorp",
+        role: "Talent Acquisition",
+        linkedinUrl: "https://www.linkedin.com/in/rohan-verma/",
+        phone: "+91-9876543210",
+        notes: "Could not find email; connect on LinkedIn",
+      },
+      {
+        name: "Ananya Rao",
+        company: "GammaLabs",
+        otherContact: "@ananya_hr on X",
+      },
+    ],
+  });
+
+  assert.equal(group.recipients.length, 3);
+  assert.equal(addedRecipients.length, 3);
+  assert.equal(group.recipients[1].linkedinUrl, "https://www.linkedin.com/in/rohan-verma/");
+  assert.equal(group.recipients[1].email, undefined);
+
+  // Re-adding the same LinkedIn contact without trailing slash dedupes and enriches
+  const enriched = await store.addContactsToGroup("HR", [
+    {
+      name: "Rohan Verma",
+      linkedinUrl: "https://www.linkedin.com/in/rohan-verma",
+      notes: "Follow up next week on LinkedIn",
+    },
+  ]);
+  assert.equal(enriched.addedRecipients.length, 0);
+  assert.equal(enriched.group.recipients.length, 3);
+  const rohan = enriched.group.recipients.find((r) => r.name === "Rohan Verma");
+  assert.equal(rohan.notes, "Follow up next week on LinkedIn");
+
+  // Mailer sends to email contacts and skips non-email contacts cleanly
+  const transport = createMockTransport();
+  const config = {
+    mail: { provider: "smtp", from: "sender@example.com", batchDelayMs: 0 },
+    smtp: { host: "smtp.example.com", from: "sender@example.com" },
+    llm: { apiKey: "" },
+    keepAlive: { replyCheckMinutes: 5 },
+  };
+  const mailer = new Mailer(config, store, transport);
+  const sendRes = await mailer.sendEmail({
+    groupNames: "HR",
+    subject: "Hello HR",
+    text: "Reaching out about engineering roles.",
+  });
+  assert.equal(sendRes.status, "sent");
+  assert.equal(sendRes.recipientCount, 1);
+  assert.deepEqual(sendRes.recipients, ["hr1@acme.com"]);
+  assert.equal(sendRes.skippedNoEmail.length, 2);
+
+  // Strategy enrollment enrolls email contacts and skips non-email contacts cleanly
+  const { StrategyRunner } = await import("../src/strategyRunner.js");
+  const { EmailContentGenerator } = await import("../src/llm.js");
+  const strategyRunner = new StrategyRunner(
+    config,
+    store,
+    mailer,
+    new EmailContentGenerator(config)
+  );
+  const stratRes = await strategyRunner.createStrategy({
+    name: "HR Sequence",
+    group: "HR",
+    useAi: false,
+    steps: [{ delay: "2d", subjectTemplate: "Hi {{firstName}}", bodyTemplate: "Hello" }],
+  });
+  assert.equal(stratRes.enrollmentSummary.enrolledCount, 1);
+  assert.equal(stratRes.enrollmentSummary.skippedNoEmail.length, 2);
+
+  // Removing by LinkedIn URL works without affecting email contacts
+  const afterRemove = await store.updateGroup("HR", {
+    removeLinkedinUrls: ["https://www.linkedin.com/in/rohan-verma"],
+  });
+  assert.equal(afterRemove.recipients.length, 2);
+  assert.equal(
+    afterRemove.recipients.some((r) => r.name === "Rohan Verma"),
+    false
+  );
+});
